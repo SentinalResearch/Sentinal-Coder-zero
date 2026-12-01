@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "human-eval-infilling"
+version = "1.0"
+dependencies = ["tqdm", "fire", "numpy"]
+
+[project.scripts]
+evaluate_functional_correctness = "human_eval_infilling.evaluate_functional_correctness:main"
+
+[tool.setuptools.packages.find]
+include = ["human_eval_infilling*"]

@@ -18,6 +18,8 @@ dependencies = [
   "tqdm",
   "transformers>=5.24.1",
   "accelerate>=1.16.0",
+  "human-eval-infilling",
+  "evalplus>=0.3.1",
 ]
 
 [project.optional-dependencies]
@@ -38,9 +40,18 @@ explicit = true            # only packages pinned below use this index
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
+human-eval-infilling = { workspace = true, editable = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.uv.extra-build-dependencies]
+human-eval-infilling = ["setuptools<81"]
+
+[tool.uv.workspace]
+members = [
+    "third_party/human-eval-infilling",
+]
