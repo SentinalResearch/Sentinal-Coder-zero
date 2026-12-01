@@ -39,27 +39,73 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return x * cos[None, None] + rotate_half(x) * sin[None, None]
 
 
+def attention_mask(T: int, window: int | None, device) -> torch.Tensor | None:
+    """Boolean Mask, True = may attend. None means plain causal (fast is_causal path)."""
+    if window is None or window >= T:
+        return None
+    i = torch.arange(T, device=device)
+    rel = i[:, None] - i[None, :]  # query position - key position
+    return (rel >= 0) & (rel < window)  # causal and within the window.
+
+
 class GQAttention(nn.Module):
-    """Grouped-query attention on top of PyTorch's fused SDPA kernel. Causal."""
+    """Grouped-query attention on top of PyTorch's fused SDPA kernel. Causal.
+
+    Options (all off by default, so a Qwen2 layer loads and matches exactly):
+          window      - sliding-window (local) attention over the last `window` tokens
+          qk_norm     - RMSNorm on each head's q and k before RoPE (training stability)
+          output_gate - per-head gate on the attention output, 2*sigmoid(W x); W starts at 0 -> gate = 1
+    """
 
     def __init__(
-        self, d_model: int, n_heads: int, n_kv_heads: int, head_dim: int, qkv_bias: bool = False
+        self,
+        d_model: int,
+        n_heads: int,
+        n_kv_heads: int,
+        head_dim: int,
+        qkv_bias: bool = False,
+        window: int | None = None,
+        qk_norm: bool = False,
+        output_gate: bool = False,
+        eps: float = 1e-6,
     ):
         super().__init__()
         assert n_heads % n_kv_heads == 0
-        self.n_heads, self.n_kv_heads, self.head_dim = n_heads, n_kv_heads, head_dim
+        self.n_heads, self.n_kv_heads, self.head_dim, self.window = (
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            window,
+        )
         self.q_proj = nn.Linear(d_model, n_heads * head_dim, bias=qkv_bias)
         self.k_proj = nn.Linear(d_model, n_kv_heads * head_dim, bias=qkv_bias)
         self.v_proj = nn.Linear(d_model, n_kv_heads * head_dim, bias=qkv_bias)
         self.o_proj = nn.Linear(n_heads * head_dim, d_model, bias=False)
+        self.q_norm = nn.RMSNorm(head_dim, eps=eps) if qk_norm else None
+        self.k_norm = nn.RMSNorm(head_dim, eps=eps) if qk_norm else None
+        self.gate_proj = nn.Linear(d_model, n_heads, bias=False) if output_gate else None
+        if self.gate_proj is not None:
+            nn.init.zeros_(self.gate_proj.weight)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         B, T, _ = x.shape
         q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)
+
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+
+        mask = attention_mask(T, self.window, x.device)
+        if mask is None:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+
+        if self.gate_proj is not None:
+            gate = 2 * torch.sigmoid(self.gate_proj(x))
+            out = out * gate.transpose(1, 2).unsqueeze(-1)
         return self.o_proj(out.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim))
 
 
@@ -90,10 +136,22 @@ class DecoderBlock(nn.Module):
         ffn_hidden: int,
         qkv_bias: bool = False,
         eps: float = 1e-6,
+        window: int | None = None,
+        qk_norm: bool = False,
+        output_gate: bool = False,
     ):
         super().__init__()
         self.input_layernorm = nn.RMSNorm(d_model, eps=eps)
-        self.self_attn = GQAttention(d_model, n_heads, n_kv_heads, head_dim, qkv_bias)
+        self.self_attn = GQAttention(
+            d_model,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            qkv_bias,
+            window=window,
+            qk_norm=qk_norm,
+            output_gate=output_gate,
+        )
         self.post_attention_layernorm = nn.RMSNorm(d_model, eps)
         self.mlp = SwiGLU(d_model, ffn_hidden)
 
