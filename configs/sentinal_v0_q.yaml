@@ -1,0 +1,25 @@
+# Sentinal v0, Qwen family (transplant target). Keeps donor function: qkv bias on, qk_norm off.
+vocab_size: 49152
+d_model: 768
+n_heads: 12
+n_kv_heads: 4
+head_dim: 64
+qkv_bias: true
+qk_norm: false
+attn_output_gate: true
+sliding_window: 1024
+global_every: 3
+rope_theta: 1000000.0
+max_seq_len: 16384
+n_prelude: 2
+n_core: 6
+n_coda: 2
+max_loops: 2
+dense_ffn_hidden: 2560
+n_experts: 30
+n_shared_experts: 1
+top_k: 2
+expert_hidden: 1024
+routing_memory: false
+exit_gate: true
+mtp_heads: 1
