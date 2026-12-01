@@ -1,0 +1,17 @@
+vocab_size: 512
+d_model: 64
+n_heads: 4
+n_kv_heads: 2
+head_dim: 16
+sliding_window: 64
+global_every: 2
+max_seq_len: 256
+n_prelude: 1
+n_core: 2
+n_coda: 1
+max_loops: 2
+dense_ffn_hidden: 128
+n_experts: 4
+n_shared_experts: 1
+top_k: 2
+expert_hidden: 64

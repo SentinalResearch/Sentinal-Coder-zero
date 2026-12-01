@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# heavy stuff lives on /data, never in git
+storage
+*.safetensors
+*.bin
+*.pt
+wandb/
+runs/
+checkpoints/
+
+.env
+*.egg-info/
