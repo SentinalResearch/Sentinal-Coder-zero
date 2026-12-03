@@ -102,6 +102,7 @@ class SentinalConfig:
 
     # Sentinal extras
     routing_memory: bool = False  # Experimental (which we will test later)
+    loop_lora_rank: int = 0
     exit_gate: bool = True
     mtp_heads: int = 1
     rms_eps: float = 1e-6
@@ -114,6 +115,7 @@ class SentinalConfig:
         assert self.n_core >= 1, "core block needs at least one layer"
         assert self.global_every >= 1
         assert self.sliding_window <= self.max_seq_len
+        assert self.loop_lora_rank >= 0
 
     # -- size accounting (check before building; numbers go in the paper) --
     def _attn_params(self) -> int:
@@ -125,6 +127,20 @@ class SentinalConfig:
         qkn = 2 * self.head_dim if self.qk_norm else 0
         return q + kv + o + bias + gate + qkn + 2 * self.d_model  # + 2 RMSNorms
 
+    def _lora_parms(self) -> int: 
+        """Per-loop LoRA on q/k/v/o of each core layer (+ q/k/v bias deltas)."""
+        if self.loop_lora_rank == 0:
+            return 0
+
+        r, d = self.loop_lora_rank, self.d_model
+        q, kv = self.n_heads * self.head_dim, self.n_kv_heads * self.head_dim
+        per_loop = r * (d + q) + 2 * r * (d + kv) + r * (q + d)
+
+        if self.qkv_bias: 
+            per_loop += q+2 * kv
+
+        return self.max_loops * per_loop
+
     def param_counts(self) -> dict[str, int]:
         swiglu = lambda hidden: 3 * self.d_model * hidden  # gate, up, down
         emb = self.vocab_size * self.d_model * (1 if self.tie_embeddings else 2)
@@ -132,12 +148,13 @@ class SentinalConfig:
         dense_layer = attn + swiglu(self.dense_ffn_hidden)
 
         expert = swiglu(self.expert_hidden)
-        router = self.d_model * self.n_experts
-        memory = (
-            (self.n_experts**2 + 1 + self.max_loops * self.n_experts) if self.routing_memory else 0
-        )
-        core_total = attn + router + memory + (self.n_experts + self.n_shared_experts) * expert
-        core_active = attn + router + memory + (self.top_k + self.n_shared_experts) * expert
+        router = self.d_model * self.n_experts + self.max_loops * self.n_experts # + per-loop bias
+        if self.routing_memory:
+            router += self.n_experts ** 2 + 1
+
+        core_common = attn + self._lora_parms() + router
+        core_total = core_common + (self.n_experts + self.n_shared_experts) * expert
+        core_active = core_common + (self.top_k + self.n_shared_experts) * expert
 
         n_dense = self.n_prelude + self.n_coda
         body_total = n_dense * dense_layer + self.n_core * core_total

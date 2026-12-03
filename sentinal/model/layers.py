@@ -86,12 +86,20 @@ class GQAttention(nn.Module):
         self.gate_proj = nn.Linear(d_model, n_heads, bias=False) if output_gate else None
         if self.gate_proj is not None:
             nn.init.zeros_(self.gate_proj.weight)
+        self.lora: LoopLoRA | None = None  # set by core layers when loop_lora_rank > 0
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, loop_idx: int = 0
+    ) -> torch.Tensor:
         B, T, _ = x.shape
-        q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        def proj(name: str, layer: nn.Linear, inp: torch.Tensor) -> torch.Tensor:
+            y = layer(inp)
+            return y if self.lora is None else y + self.lora.delta(name, inp, loop_idx)
+
+        q = proj("q", self.q_proj, x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k = proj("k", self.k_proj, x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = proj("v", self.v_proj, x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         if self.q_norm is not None:
             q, k = self.q_norm(q), self.k_norm(k)
 
@@ -106,7 +114,8 @@ class GQAttention(nn.Module):
         if self.gate_proj is not None:
             gate = 2 * torch.sigmoid(self.gate_proj(x))
             out = out * gate.transpose(1, 2).unsqueeze(-1)
-        return self.o_proj(out.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim))
+        out = out.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim)
+        return proj("o", self.o_proj, out)
 
 
 class SwiGLU(nn.Module):
@@ -120,6 +129,40 @@ class SwiGLU(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class LoopLoRA(nn.Module):
+    """Per-loop low-rank deltas for an attention block: loop k uses W + B_k A_k (and bias + b_k).
+
+    B starts at zero, so every loop starts on the shared weights. The transplant overwrites
+    loop k>0 with an SVD of (donor layer for loop k) - (donor layer for loop 0).
+    """
+
+    def __init__(self, n_loops: int, rank: int, d_model: int, q_dim: int, kv_dim: int, bias: bool):
+        super().__init__()
+        dims = {
+            "q": (d_model, q_dim),
+            "k": (d_model, kv_dim),
+            "v": (d_model, kv_dim),
+            "o": (q_dim, d_model),
+        }
+        self.A = nn.ParameterDict(
+            {n: nn.Parameter(torch.randn(n_loops, rank, i) * 0.02) for n, (i, _) in dims.items()}
+        )
+        self.B = nn.ParameterDict(
+            {n: nn.Parameter(torch.zeros(n_loops, o, rank)) for n, (_, o) in dims.items()}
+        )
+        self.bias = (
+            nn.ParameterDict({n: nn.Parameter(torch.zeros(n_loops, dims[n][1])) for n in "qkv"})
+            if bias
+            else None
+        )
+
+    def delta(self, name: str, x: torch.Tensor, loop_idx: int) -> torch.Tensor:
+        d = F.linear(F.linear(x, self.A[name][loop_idx]), self.B[name][loop_idx])
+        if self.bias is not None and name in self.bias:
+            d = d + self.bias[name][loop_idx]
+        return d
 
 
 class DecoderBlock(nn.Module):

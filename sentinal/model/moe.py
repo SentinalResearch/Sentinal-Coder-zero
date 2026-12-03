@@ -53,21 +53,19 @@ class MoE(nn.Module):
         self.shared = nn.ModuleList(SwiGLU(d_model, expert_hidden) for _ in range(n_shared))
         self.register_buffer("balance_bias", torch.zeros(n_experts))
         self.register_buffer(name="load_accum", tensor=torch.zeros(n_experts), persistent=False)
-
+        self.loop_bias = nn.Parameter(torch.zeros(max_loops, n_experts))  # b_k, always on
+        self.routed_scale = 1.0  # runtime multiplier on routed experts (top-k annealing)
         if routing_memory:
-            self.mem_proj = nn.Parameter(torch.zeros(n_experts, n_experts))
-            self.loop_bias = nn.Parameter(torch.zeros(max_loops, n_experts))
-            self.mem_alpha = nn.Parameter(torch.zeros(()))
+            self.mem_proj = nn.Parameter(torch.zeros(n_experts, n_experts))  # U
+            self.mem_alpha = nn.Parameter(torch.zeros(()))  # a = sigmoid(0) = 0.5
 
     def forward(self, x: torch.Tensor, memory: torch.Tensor | None = None, loop_idx: int = 0):
         """x: (B, T, d). memory: (B*T, E) or None. Returns (out, new_memory, probs)."""
         B, T, D = x.shape
         flat = x.reshape(-1, D)
-        logits = self.router(flat).float()  # route in FP32
-        if self.routing_memory:
-            logits = logits + self.loop_bias[loop_idx]
-            if memory is not None:
-                logits = logits + memory @ self.mem_proj.T
+        logits = self.router(flat).float() + self.loop_bias[loop_idx]  # route in FP32
+        if self.routing_memory and memory is not None:
+            logits = logits + memory @ self.mem_proj.T
         probs = logits.softmax(-1)  # (N, E)
 
         _, idx = torch.topk(logits + self.balance_bias, self.top_k, dim=-1)  # bias on picks
@@ -81,7 +79,7 @@ class MoE(nn.Module):
             if tok.numel() == 0:
                 continue
             y = self.experts.forward_one(e, flat[tok])
-            out.index_add_(0, tok, y * weights[tok, slot, None].to(y.dtype))
+            out.index_add_(0, tok, y * (weights[tok, slot, None] * self.routed_scale).to(y.dtype))
         for s in self.shared:
             out = out + s(flat)
 

@@ -92,9 +92,10 @@ class SentinalModel(nn.Module):
                 and m.gate_proj.out_features == self.cfg.n_heads
             ):
                 nn.init.zeros_(m.gate_proj.weight)  # attention output gate -> 1
+            if hasattr(m, "loop_bias"):
+                nn.init.zeros_(m.loop_bias)
             if hasattr(m, "mem_proj"):
                 nn.init.zeros_(m.mem_proj)
-                nn.init.zeros_(m.loop_bias)
                 nn.init.zeros_(m.mem_alpha)
         nn.init.zeros_(self.core.loop_emb)
 
@@ -122,6 +123,17 @@ class SentinalModel(nn.Module):
     # -------------------------- Helpers
     def moe_layers(self):
         return [layer.moe for layer in self.core.layers]
+
+    def set_top_k(self, k: int, rescale: bool = True) -> None:
+        """Change experts per token at runtime.
+
+        rescale=True : kept experts share the full weight (each counts top_k_built / k times more)
+        rescale=False: each kept expert keeps the weight it had with all top_k_built active
+        """
+        for moe in self.moe_layers():
+            assert 1 <= k <= moe.n_experts
+            moe.top_k = k
+            moe.routed_scale = 1.0 if rescale else k / self.cfg.top_k
 
     def num_params(self, exclude_extras: bool = False) -> int:
         """exclude_extras drops the MTP head, loop embeddings and exit gate (not in config counts)."""

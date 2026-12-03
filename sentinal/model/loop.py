@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from sentinal.config import SentinalConfig
-from sentinal.model.layers import GQAttention
+from sentinal.model.layers import GQAttention, LoopLoRA
 from sentinal.model.moe import MoE
 
 
@@ -31,6 +31,16 @@ class CoreLayer(nn.Module):
             eps=cfg.rms_eps,
         )
 
+        if cfg.loop_lora_rank > 0:
+            self.self_attn.lora = LoopLoRA(
+                cfg.max_loops,
+                cfg.loop_lora_rank,
+                cfg.d_model,
+                cfg.n_heads * cfg.head_dim,
+                cfg.n_kv_heads * cfg.head_dim,
+                cfg.qkv_bias,
+            )
+
         self.post_attention_layernorm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
         self.moe = MoE(
             cfg.d_model,
@@ -43,7 +53,7 @@ class CoreLayer(nn.Module):
         )
 
     def forward(self, x, cos, sin, memory, loop_idx):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, loop_idx)
         y, memory, probs = self.moe(self.post_attention_layernorm(x), memory, loop_idx)
         return x + y, memory, probs
 
