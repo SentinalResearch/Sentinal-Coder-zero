@@ -85,12 +85,14 @@ class MoE(nn.Module):
 
         with torch.no_grad():
             self.load_accum += torch.bincount(idx.flatten(), minlength=self.n_experts).float()
-
+        content = self.router(flat).float() # What this token wants
+        logits = content + self.loop_bias[loop_idx] # Where this loop is allowed to go
         new_memory = None
         if self.routing_memory:
             a = torch.sigmoid(self.mem_alpha)
-            prev = memory if memory is not None else torch.zeros_like(probs)
-            new_memory = a * prev + (1 - a) * probs
+            p_content = content.softmax(-1)
+            prev = memory if memory is not None else torch.zeros_like(p_content)
+            new_memory = a * prev + (1 - a) * p_content
         return out.reshape(B, T, D), new_memory, probs
 
     @torch.no_grad()
