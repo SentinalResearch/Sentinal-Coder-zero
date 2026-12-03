@@ -8,10 +8,10 @@ head_dim: 128
 qkv_bias: true
 qk_norm: false
 attn_output_gate: true
-sliding_window: 1024
+sliding_window: 16384
 global_every: 3
 rope_theta: 1000000.0
-max_seq_len: 16384
+max_seq_len: 16384 # = max_seq_len -> every layer attends globally, like the donor
 n_prelude: 2
 n_core: 12            # 12 shared layers x 2 loops = donor layers 2..25
 n_coda: 2
@@ -27,3 +27,4 @@ routing_memory: false
 exit_gate: true
 mtp_heads: 1
 attn_per_loop: true
+global_every: 1

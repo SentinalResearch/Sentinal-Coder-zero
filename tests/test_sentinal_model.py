@@ -89,3 +89,13 @@ def test_tiny_model_overfits_one_batch():
         loss.backward()
         opt.step()
     assert loss.item() < 0.5 * first, (first, loss.item())
+
+
+def test_moe_output_independent_of_batch_size():
+    cfg, model = make([])
+    moe = model.eval().core.layers[0].moe
+    x = torch.randn(1, 10, cfg.d_model)
+    with torch.inference_mode():
+        full = moe(x, None, 0)[0]
+        one = torch.cat([moe(x[:, t : t + 1], None, 0)[0] for t in range(10)], 1)
+    torch.testing.assert_close(full, one, atol=1e-6, rtol=1e-6)
