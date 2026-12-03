@@ -19,17 +19,11 @@ class CoreLayer(nn.Module):
     def __init__(self, cfg: SentinalConfig, is_global: bool):
         super().__init__()
         self.input_layernorm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
-        self.self_attn = GQAttention(
-            cfg.d_model,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            cfg.qkv_bias,
-            window=None if is_global else cfg.sliding_window,
-            qk_norm=cfg.qk_norm,
-            output_gate=cfg.attn_output_gate,
-            eps=cfg.rms_eps,
-        )
+        self.self_attn = self._make_attn(cfg, is_global)
+
+        self.self_attn_extra = nn.ModuleList(
+            [self._make_attn(cfg, is_global) for _ in range(cfg.max_loops - 1)]
+        ) if cfg.attn_per_loop else None
 
         if cfg.loop_lora_rank > 0:
             self.self_attn.lora = LoopLoRA(
@@ -51,11 +45,30 @@ class CoreLayer(nn.Module):
             cfg.routing_memory,
             cfg.max_loops,
         )
+    def attn_for(self, loop_idx):
+        if self.self_attn_extra is None or loop_idx == 0:
+            return self.self_attn
+        return self.self_attn_extra[loop_idx - 1]
 
     def forward(self, x, cos, sin, memory, loop_idx):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, loop_idx)
+        x = x + self.attn_for(loop_idx)(self.input_layernorm(x), cos, sin, loop_idx)
         y, memory, probs = self.moe(self.post_attention_layernorm(x), memory, loop_idx)
         return x + y, memory, probs
+
+    @staticmethod
+    def _make_attn(cfg, is_global):
+        return GQAttention(
+            cfg.d_model,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cfg.qkv_bias,
+            window=None if is_global else cfg.sliding_window,
+            qk_norm=cfg.qk_norm,
+            output_gate=cfg.attn_output_gate,
+            eps=cfg.rms_eps,
+        )
+
 
 
 class ExitGate(nn.Module):

@@ -103,6 +103,7 @@ class SentinalConfig:
     # Sentinal extras
     routing_memory: bool = False  # Experimental (which we will test later)
     loop_lora_rank: int = 0
+    attn_per_loop: bool = False
     exit_gate: bool = True
     mtp_heads: int = 1
     rms_eps: float = 1e-6
@@ -116,6 +117,9 @@ class SentinalConfig:
         assert self.global_every >= 1
         assert self.sliding_window <= self.max_seq_len
         assert self.loop_lora_rank >= 0
+        if self.attn_per_loop:
+            assert self.loop_lora_rank == 0, "attn_per_loop, replaces LoRA: set loop_lora_rank=0"
+            assert self.max_loops >= 2, "attn_per_loop needs max_loops >= 2"
 
     # -- size accounting (check before building; numbers go in the paper) --
     def _attn_params(self) -> int:
@@ -151,8 +155,9 @@ class SentinalConfig:
         router = self.d_model * self.n_experts + self.max_loops * self.n_experts # + per-loop bias
         if self.routing_memory:
             router += self.n_experts ** 2 + 1
-
-        core_common = attn + self._lora_parms() + router
+        n_attn = self.max_loops if self.attn_per_loop else 1
+        norms = 2 * self.d_model             # input + post-attention RMSNorm: per layer, not per loop
+        core_common = n_attn * (attn-norms)+ norms +self._lora_parms() + router
         core_total = core_common + (self.n_experts + self.n_shared_experts) * expert
         core_active = core_common + (self.top_k + self.n_shared_experts) * expert
 

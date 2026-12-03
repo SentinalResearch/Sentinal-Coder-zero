@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+import re
 import torch
+
 
 from sentinal.config import QwenDonorConfig, SentinalConfig
 from sentinal.model.sentinal import SentinalModel
@@ -166,7 +168,17 @@ def build_v2_from_qwen(
         la, p = donor_layers[0], f"core.layers.{j}."
         base = mapped_attention(la)
         write_attention(p, base, la)
-
+        if tc.attn_per_loop:
+            # loop k gets donor layer lb's attention as its own weights (exact, no SVD)
+            for k, lb in enumerate(donor_layers[1:], start=1):
+                tgt, ratio = mapped_attention(lb), s_in[lb] / s_in[la]
+                q = f"{p}self_attn_extra.{k - 1}."
+                for n in ("q", "k", "v"):  # read the shared normed input -> ratio
+                    out[f"{q}{n}_proj.weight"] = ratio * tgt[n + "_w"]
+                    if tgt[n + "_b"] is not None:
+                        out[f"{q}{n}_proj.bias"] = tgt[n + "_b"]
+                out[f"{q}o_proj.weight"] = tgt["o_w"]  # writes to the residual -> no ratio
+                
         if tc.loop_lora_rank > 0:
             r, names = tc.loop_lora_rank, ("q", "k", "v", "o")
             A = {n: torch.zeros(tc.max_loops, r, base[n + "_w"].shape[1]) for n in names}
@@ -222,6 +234,7 @@ def build_v2_from_qwen(
         "neurons_kept_per_layer": n_per * h,
         "donor_ffn": F_,
         "lora_rel_error_mean": round(sum(lora_err) / len(lora_err), 4) if lora_err else None,
+        "attn_per_loop": tc.attn_per_loop,
     }
     return out, report
 
@@ -359,7 +372,9 @@ def build_from_qwen(
 def init_model(tc: SentinalConfig, sd: dict) -> SentinalModel:
     model = SentinalModel(tc)
     missing, unexpected = model.load_state_dict(sd, strict=False)
-    bad = [k for k in missing if not any(a in k for a in ALLOWED_MISSING)]
+    # loop-k attention follows the same rules as loop-1 attention
+    as_loop1 = lambda k: re.sub(r"self_attn_extra\.\d+\.", "self_attn.", k)
+    bad = [k for k in missing if not any(a in as_loop1(k) for a in ALLOWED_MISSING)]
     if unexpected or bad:
         raise KeyError(f"unexpected={unexpected[:5]} missing={bad[:5]}")
     return model

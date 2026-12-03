@@ -1,0 +1,29 @@
+# Sentinal-Coder-0 (v2), Qwen family: width 1280, donor head geometry, every donor layer mapped.
+vocab_size: 49152
+d_model: 1280
+tie_embeddings: false
+n_heads: 12
+n_kv_heads: 2
+head_dim: 128
+qkv_bias: true
+qk_norm: false
+attn_output_gate: true
+sliding_window: 1024
+global_every: 3
+rope_theta: 1000000.0
+max_seq_len: 16384
+n_prelude: 2
+n_core: 12            # 12 shared layers x 2 loops = donor layers 2..25
+n_coda: 2
+max_loops: 2
+min_loops: 2
+dense_ffn_hidden: 8960
+n_experts: 16         # 8 groups per donor layer x 2 loops
+n_shared_experts: 0
+top_k: 8              # day 0: all of a layer's groups; anneal to 2 during healing
+expert_hidden: 1120   # 8960 / 8: groups tile the FFN exactly
+loop_lora_rank: 0
+routing_memory: false
+exit_gate: true
+mtp_heads: 1
+attn_per_loop: true

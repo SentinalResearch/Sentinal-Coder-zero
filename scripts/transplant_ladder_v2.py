@@ -17,6 +17,7 @@ from sentinal.eval.bpb import bpb_sentinal
 from sentinal.io.weights import iter_tensors
 from sentinal.transplant.build import build_v2_from_qwen, init_model
 from sentinal.transplant.calibrate import CalibStats
+from sentinal.transplant.inputs import load_inputs
 
 #            name                                    (config overrides,            runtime top-k)
 VARIANTS = {
@@ -29,6 +30,7 @@ VARIANTS = {
     "V5b rank 128, top-k 4, no rescale": (["loop_lora_rank=128"], 4, False),
     "V6 rank 128, top-k 2": (["loop_lora_rank=128"], 2, True),
     "V6b rank 128, top-k 2, no rescale": (["loop_lora_rank=128"], 2, False),
+    "V7 separate attention per loop, top-k 8": (["loop_lora_rank=0", "attn_per_loop=true"], None, False),
 }
 
 
@@ -40,16 +42,11 @@ def main() -> None:
     ap.add_argument("--only", nargs="*", default=None)
     args = ap.parse_args()
 
-    dc = QwenDonorConfig.from_hf(paths.donor(args.donor))
-    stats = CalibStats.load(paths.TRANSPLANT / args.donor / "calib_stats.pt")
     base = load_yaml(SentinalConfig, args.config)
-    vocab_dir = paths.TRANSPLANT / f"{args.donor}-vocab{base.vocab_size}"
-    kept = torch.load(vocab_dir / "kept_old_ids.pt").tolist()
-    tok = Tokenizer.from_file(str(vocab_dir / "tokenizer.json"))
-    texts = read_calib(paths.CALIB / "python_calib_v0.jsonl")
-    held_out = texts[int(0.9 * len(texts)) :][: args.eval_files]
-    sd = dict(iter_tensors(paths.donor(args.donor), dtype=torch.float32))
-
+    inp = load_inputs(args.donor, base.vocab_size, args.eval_files)
+    dc, stats, kept, tok, held_out, sd = (
+            inp.dc, inp.stats, inp.kept, inp.tok, inp.held_out, inp.sd)
+        
     results = {}
     for name, (overrides, top_k, rescale) in VARIANTS.items():
         if args.only and not any(name.startswith(o) for o in args.only):
