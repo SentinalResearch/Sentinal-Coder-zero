@@ -11,6 +11,8 @@ import json
 import random
 from pathlib import Path
 
+FIM_PREFIX, FIM_SUFFIX, FIM_MIDDLE = "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"
+
 
 def find_python_files(
     roots: list[Path], min_bytes: int = 1_000, max_bytes: int = 100_000
@@ -60,3 +62,20 @@ def read_calib(path: Path, limit: int | None = None) -> list[str]:
                 break
             texts.append(json.loads(line)["text"])
     return texts
+
+
+def fim_transform(text: str, rng, rate: float = 0.5, max_middle_lines: int = 10) -> str:
+    """With probability `rate`, rewrite a file into Qwen's PSM FIM format:
+    <|fim_prefix|>prefix<|fim_suffix|>suffix<|fim_middle|>middle
+    The middle is 1..max_middle_lines whole lines, and half the time it starts mid-line,
+    like a cursor inside a line in the editor."""
+    lines = text.splitlines(keepends=True)
+    if rng.random() >= rate or len(lines) < 4:
+        return text
+    a = rng.randrange(1, len(lines) - 1)
+    b = min(len(lines) - 1, a + rng.randint(1, max_middle_lines))
+    pre, mid, suf = "".join(lines[:a]), "".join(lines[a:b]), "".join(lines[b:])
+    if rng.random() < 0.5 and len(lines[a]) > 2:
+        cut = rng.randrange(1, len(lines[a]) - 1)
+        pre, mid = pre + lines[a][:cut], lines[a][:cut] + "".join(lines[a + 1 : b])
+    return f"{FIM_PREFIX}{pre}{FIM_SUFFIX}{suf}{FIM_MIDDLE}{mid}"

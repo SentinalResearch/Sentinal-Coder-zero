@@ -32,9 +32,16 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--donor", default="Qwen2.5-Coder-1.5B")
     ap.add_argument("--config", default="configs/sentinal_c0.yaml")
-    ap.add_argument("--out", default="c0-day0")
+    ap.add_argument("--out", default="c0-day0-fim")
     ap.add_argument("--eval-files", type=int, default=30)
     ap.add_argument("--set", nargs="*", default=[], help="config overrides, e.g. top_k=4")
+    ap.add_argument(
+        "--stats",
+        default="calib_stats_fim.pt",
+        help="calibration stats file in /data/transplant/<donor>/",
+    )
+    ap.add_argument("--stats", default="calib_stats_fim.pt",...)
+    ap.add_argument("--out", default="c0-day0-fim")
     args = ap.parse_args()
     t0 = time.time()
 
@@ -42,20 +49,20 @@ def main() -> None:
     assert tc.attn_per_loop and tc.loop_lora_rank == 0, "day-0 Coder-0 = separate attention"
 
     print("1/4 loading donor, calibration stats, vocab trim", flush=True)
-    inp = load_inputs(args.donor, tc.vocab_size, args.eval_files)
+    inp = load_inputs(args.donor, tc.vocab_size, args.eval_files, stats_name=args.stats)
 
     print("2/4 build_v2_from_qwen (CPU)", flush=True)
     new_sd, report = build_v2_from_qwen(inp.sd, inp.dc, inp.stats, inp.kept, tc)
-    inp.sd = None                                    # free the donor (6 GB)
+    inp.sd = None  # free the donor (6 GB)
     model = init_model(tc, new_sd).eval()
-    del new_sd                                       # free the built dict (5 GB)
+    del new_sd  # free the built dict (5 GB)
 
     n_params = model.num_params(exclude_extras=True)
     n_extras = sum(p.numel() for p in model.parameters()) - n_params
     expected = tc.param_counts()["total"]
     assert n_params == expected, f"model has {n_params:,} params, config says {expected:,}"
     print(f"   {n_params:,} params (+ {n_extras:,} training extras: MTP head, exit gate)")
-        
+
     print("3/4 day-0 bpb (GPU, fp32 like the ladder)", flush=True)
     model = model.to("cuda:0")
     bpb = bpb_sentinal(model, inp.tok, inp.held_out, n_loops=tc.max_loops)
@@ -65,19 +72,26 @@ def main() -> None:
     print("4/4 saving bf16", flush=True)
     ckpt = paths.CHECKPOINTS / args.out
     ckpt.mkdir(parents=True, exist_ok=True)
-    state = {k: v.detach().to("cpu", torch.bfloat16).contiguous()
-             for k, v in model.state_dict().items()}
+    state = {
+        k: v.detach().to("cpu", torch.bfloat16).contiguous() for k, v in model.state_dict().items()
+    }
     save_file(state, str(ckpt / "model.safetensors"), metadata={"format": "pt"})
     save_yaml(tc, ckpt / "config.yaml")
-    (ckpt / "report.json").write_text(json.dumps({
-        "model": "Sentinal-Coder-0 day 0",
-        "donor": args.donor,
-        "git_commit": git_commit(),
-        "minutes": round((time.time() - t0) / 60, 1),
-        "params": {**tc.param_counts(), "training_extras": n_extras},
-        "bpb": {"donor": donor_bpb, "day0": round(bpb, 4), "eval_files": args.eval_files},
-        "build": report,
-    }, indent=2))
+    (ckpt / "report.json").write_text(
+        json.dumps(
+            {
+                "model": "Sentinal-Coder-0 day 0",
+                "donor": args.donor,
+                "git_commit": git_commit(),
+                "minutes": round((time.time() - t0) / 60, 1),
+                "params": {**tc.param_counts(), "training_extras": n_extras},
+                "bpb": {"donor": donor_bpb, "day0": round(bpb, 4), "eval_files": args.eval_files},
+                "calib_stats": args.stats,
+                "build": report,
+            },
+            indent=2,
+        )
+    )
     print(f"   saved {ckpt} ({n_params / 1e9:.3f}B params)", flush=True)
 
 

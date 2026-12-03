@@ -41,9 +41,10 @@ def parity(model, tok, text: str, n_prompt: int, n_decode: int, device):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default=str(paths.CHECKPOINTS / "c0-day0"))
+    ap.add_argument("--ckpt", default=str(paths.CHECKPOINTS / "c0-day0-fim"))
     ap.add_argument("--donor", default="Qwen2.5-Coder-1.5B")
     ap.add_argument("--max-new", type=int, default=96)
+
     args = ap.parse_args()
     device = torch.device("cuda:0")
 
