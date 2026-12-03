@@ -58,3 +58,55 @@ class HFCompleter:
     def unload(self) -> None:
         del self.model
         torch.cuda.empty_cache()
+
+
+class EngineCompleter:
+    """Greedy completion for a Sentinal checkpoint through our reference engine. Batch 1.
+
+    stop_on_newline: stop at the first token containing a newline. The single-line FIM metric
+    only looks at the first line, so results are identical but much faster.
+    """
+
+    def __init__(
+        self,
+        ckpt: str,
+        tokenizer_path: str,
+        device: str = "cuda:0",
+        max_len: int = 4096,
+        stop_on_newline: bool = False,
+        name: str | None = None,
+    ):
+        from pathlib import Path
+
+        from tokenizers import Tokenizer
+
+        from sentinal.engine.load import load_checkpoint
+        from sentinal.engine.reference import ReferenceEngine
+        from sentinal.engine.sampling import STOP_TOKENS, special_ids
+
+        self.name = name or Path(ckpt).name
+        self.tok = Tokenizer.from_file(str(tokenizer_path))
+        assert len(self.tok.encode("<|fim_prefix|>").ids) == 1, "FIM token strings not recognized"
+        self.model = load_checkpoint(ckpt, device)
+        self.engine = ReferenceEngine(self.model, max_len=max_len)
+        stops = set(special_ids(self.tok, STOP_TOKENS))
+        if stop_on_newline:
+            stops |= {i for i in range(self.tok.get_vocab_size()) if "\n" in self.tok.decode([i])}
+        self.stops = stops
+
+    @torch.inference_mode()
+    def complete(self, prompts: list[str], max_new_tokens: int = 64) -> list[str]:
+        from tqdm import tqdm
+
+        from sentinal.engine.sampling import GenConfig, generate
+
+        gc = GenConfig(max_new_tokens=max_new_tokens, stop_ids=self.stops)
+        outs = []
+        for p in tqdm(prompts, desc=self.name):
+            r = generate(self.engine, self.tok.encode(p).ids, gc)
+            outs.append(self.tok.decode(r["tokens"], skip_special_tokens=True))
+        return outs
+
+    def unload(self) -> None:
+        del self.engine, self.model
+        torch.cuda.empty_cache()
