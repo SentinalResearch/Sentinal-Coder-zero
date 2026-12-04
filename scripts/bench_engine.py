@@ -8,6 +8,7 @@ import argparse
 import torch
 
 from sentinal import paths
+from sentinal.engine.graph import GraphEngine
 from sentinal.engine.load import load_checkpoint
 from sentinal.engine.reference import ReferenceEngine
 from sentinal.engine.sampling import GenConfig, generate
@@ -36,18 +37,26 @@ def main():
     model = load_checkpoint(args.ckpt)
     prompt = torch.randint(0, model.cfg.vocab_size, (args.prompt_len,)).tolist()
     gc = GenConfig(max_new_tokens=args.new)  # no stop tokens: always full length
+    L = args.prompt_len + args.new + 8  # cache size: prompt + new tokens + slack
+    engines = (
+        ("reference", lambda: ReferenceEngine(model, L, moe_fast=False)),
+        ("sync-free MoE", lambda: ReferenceEngine(model, L, moe_fast=True)),
+        ("CUDA graph", lambda: GraphEngine(model, L)),
+    )
     print(f"{'mode':16s} {'k':>2} {'TTFT ms':>8} {'tok/s':>7} {'ceiling':>8} {'% of ceiling':>13}")
     for k in (8, 2):
         model.set_top_k(k, rescale=False)
         ceiling = BANDWIDTH_GBS * 1e9 / bytes_per_token(model, k)
-        for name, fast in (("reference", False), ("sync-free MoE", True)):
-            eng = ReferenceEngine(model, max_len=args.prompt_len + args.new + 8, moe_fast=fast)
-            generate(eng, prompt, GenConfig(max_new_tokens=8))  # warm-up (kernels, caches)
+        for name, make in engines:
+            eng = make()  # new engine per k: graphs bake in top_k
+            generate(eng, prompt, GenConfig(max_new_tokens=8))  # warm-up (+ graph recording)
             r = generate(eng, prompt, gc)
             print(
                 f"{name:16s} {k:>2} {r['ttft_ms']:>8} {r['decode_tok_s']:>7} {ceiling:>8.0f}"
                 f" {100 * r['decode_tok_s'] / ceiling:>12.0f}%"
             )
+            del eng
+            torch.cuda.empty_cache()
     model.set_top_k(model.cfg.top_k, rescale=False)
 
 

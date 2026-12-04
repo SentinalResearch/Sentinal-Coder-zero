@@ -34,6 +34,31 @@ class ReferenceEngine:
         self.cache.reset()
 
     # ---------------------------------------------------------------- attention with cache
+
+    def _qkv(self, attn, x, cos, sin, loop_idx):
+        B, T, _ = x.shape
+
+        def proj(name, layer, inp):
+            y = layer(inp)
+            return y if attn.lora is None else y + attn.lora.delta(name, inp, loop_idx)
+
+        q = proj("q", attn.q_proj, x).view(B, T, attn.n_heads, attn.head_dim).transpose(1, 2)
+        k = proj("k", attn.k_proj, x).view(B, T, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+        v = proj("v", attn.v_proj, x).view(B, T, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+
+        if attn.q_norm is not None:
+            q, k = attn.q_norm(q), attn.k_norm(k)
+        return apply_rope(q, cos, sin), apply_rope(k, cos, sin), v, proj
+
+    def _out(self, attn, x, out, proj):
+        B, T, _ = x.shape
+        if attn.gate_proj is not None:
+            gate = 2 * torch.sigmoid(attn.gate_proj(x))
+            out = out * gate.transpose(1, 2).unsqueeze(-1)
+        out = out.transpose(1, 2).reshape(B, T, attn.n_heads * attn.head_dim)
+
+        return proj("o", attn.o_proj, out)
+
     def _mask(self, T: int, window: int | None, device):
         """Which cached keys each of the T new queries may see. None = all of them."""
         start, end = self.cache.pos, self.cache.pos + T
@@ -49,44 +74,20 @@ class ReferenceEngine:
         return allowed
 
     def _attend(self, attn: GQAttention, x, cos, sin, p: int, loop_idx: int):
-        """Same math as GQAttention.forward, but K/V go through the cache for pass p."""
-        B, T, _ = x.shape
-
-        def proj(name, layer, inp):
-            y = layer(inp)
-            return y if attn.lora is None else y + attn.lora.delta(name, inp, loop_idx)
-
-        q = proj("q", attn.q_proj, x).view(B, T, attn.n_heads, attn.head_dim).transpose(1, 2)
-        k = (
-            proj("k", layer=attn.k_proj, inp=x)
-            .view(B, T, attn.n_kv_heads, attn.head_dim)
-            .transpose(1, 2)
-        )
-        v = (
-            proj("v", layer=attn.v_proj, inp=x)
-            .view(B, T, attn.n_kv_heads, attn.head_dim)
-            .transpose(1, 2)
-        )
-
-        if attn.q_norm is not None:
-            q, k = attn.q_norm(q), attn.k_norm(k)
-        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-
-        self.cache.write(p, k, v)  # store rotated keys
-        K, V = self.cache.read(p, T)  # everything up to this step
-
+        q, k, v, proj = self._qkv(attn, x, cos, sin, loop_idx)
+        T = x.shape[1]
+        self.cache.write(p, k, v)
+        K, V = self.cache.read(p, T)
         mask = self._mask(T, attn.window, x.device)
         self._on_attn(p, attn, q, K, mask)
         if mask is CAUSAL:
             out = F.scaled_dot_product_attention(q, K, V, is_causal=True, enable_gqa=True)
         else:
             out = F.scaled_dot_product_attention(q, K, V, attn_mask=mask, enable_gqa=True)
+        return self._out(attn, x, out, proj)
 
-        if attn.gate_proj is not None:
-            gate = 2 * torch.sigmoid(attn.gate_proj(x))
-            out = out * gate.transpose(1, 2).unsqueeze(-1)
-        out = out.transpose(1, 2).reshape(B, T, attn.n_heads * attn.head_dim)
-        return proj("o", attn.o_proj, out)
+    def _moe(self, moe, x, memory, k):
+        return moe_gather(moe, x, memory, k) if self.moe_fast else moe(x, memory, k)
 
     def _dense(self, block, x, cos, sin, p: int):
         x = x + self._attend(block.self_attn, block.input_layernorm(x), cos, sin, p, 0)
@@ -98,39 +99,37 @@ class ReferenceEngine:
     @torch.inference_mode()
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         """input_ids (1, T): the next T tokens. Returns logits (1, T, V). Advances the cache."""
-        m, L = self.model, self.layout
         assert input_ids.shape[0] == 1, "reference engine is batch 1"
         T, start = input_ids.shape[1], self.cache.pos
+        positions = torch.arange(start, start + T, device=input_ids.device)
+        logits = self._body(input_ids, positions)
+        self.cache.advance(T)
+        return logits
 
+    def _body(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        """The model's forward for these tokens at these positions (positions may be a GPU tensor)."""
+        m, L = self.model, self.layout
         x = m.embed_tokens(input_ids)
-        cos, sin = m.rope(torch.arange(start, start + T, device=input_ids.device), x.dtype)
-
+        cos, sin = m.rope(positions, x.dtype)
         for i, block in enumerate(m.prelude):
             x = self._dense(block, x, cos, sin, L.prelude(i))
-
         memories = [None] * len(m.core.layers)  # routing memory, per token, per layer
         for k in range(self.n_loops):
             x = x + m.core.loop_emb[k]
             for j, layer in enumerate(m.core.layers):
                 p = L.core(j, k)
-                h = layer.input_layernorm(x)
-                x = x + self._attend(layer.attn_for(k), h, cos, sin, p, k)
-                moe_in = layer.post_attention_layernorm(x)
-                if self.moe_fast:
-                    y, memories[j], probs = moe_gather(layer.moe, moe_in, memories[j], k)
-                else:
-                    y, memories[j], probs = layer.moe(moe_in, memories[j], k)
+                x = x + self._attend(layer.attn_for(k), layer.input_layernorm(x), cos, sin, p, k)
+                y, memories[j], probs = self._moe(
+                    layer.moe, layer.post_attention_layernorm(x), memories[j], k
+                )
                 x = x + y
                 self._on_moe(p, k, layer.moe, probs, memories[j])
                 self._on_pass(p, x)
             self._on_loop_end(k, x)
-
         for i, block in enumerate(m.coda):
             x = self._dense(block, x, cos, sin, L.coda(i))
 
-        logits = F.linear(m.norm(x), m.output_weight())
-        self.cache.advance(T)  # once, after all passes wrote
-        return logits
+        return F.linear(m.norm(x), m.output_weight())
 
     # ---------------------------------------------------------------- hooks
     # No-ops here. TraceEngine overrides them to record; the forward itself never changes.

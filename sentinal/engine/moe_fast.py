@@ -17,7 +17,7 @@ def moe_gather(moe, x: torch.Tensor, memory=None, loop_idx: int = 0):
     "Returns (out, memroy, probs), like Moe.Forward"
     B, T, D = x.shape
     shared = getattr(moe, "shared", None)
-    if B * T > MAX_TOKENS or moe.routing_memory or (shared is not None and len(shared) > 0):
+    if B * T > MAX_TOKENS or moe.routing_memory:
         return moe(x, memory, loop_idx)
 
     flat = x.reshape(-1, D)  # (N, D)
@@ -32,4 +32,7 @@ def moe_gather(moe, x: torch.Tensor, memory=None, loop_idx: int = 0):
     u = torch.einsum("nd,nkhd->nkh", flat, ex.up[idx])
     y = torch.einsum("nkh,nkdh->nkd", F.silu(g) * u, ex.down[idx])  # (N, k, D)
     out = (y * w.unsqueeze(-1).to(y.dtype)).sum(1)
+    if shared is not None:
+        for s in shared:  # always-on experts: no routing, no sync
+            out = out + s(flat)
     return out.view(B, T, D), None, probs
