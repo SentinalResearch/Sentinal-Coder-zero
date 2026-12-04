@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from sentinal.engine.cache import KVCache
+from sentinal.engine.moe_fast import moe_gather
 from sentinal.model.layers import GQAttention, apply_rope
 from sentinal.model.sentinal import SentinalModel
 
@@ -18,13 +19,16 @@ CAUSAL = "causal"  # marker: plain causal attention over a chunk starting at pos
 
 
 class ReferenceEngine:
-    def __init__(self, model: SentinalModel, max_len: int, n_loops: int | None = None):
+    def __init__(
+        self, model: SentinalModel, max_len: int, n_loops: int | None = None, moe_fast: bool = False
+    ):
         self.model = model.eval()
         self.cfg = model.cfg
         self.n_loops = n_loops or self.cfg.max_loops
         p = next(model.parameters())
         self.cache = KVCache(self.cfg, max_len, p.device, p.dtype, n_loops=self.n_loops)
         self.layout = self.cache.layout
+        self.moe_fast = moe_fast
 
     def reset(self) -> None:
         self.cache.reset()
@@ -111,7 +115,11 @@ class ReferenceEngine:
                 p = L.core(j, k)
                 h = layer.input_layernorm(x)
                 x = x + self._attend(layer.attn_for(k), h, cos, sin, p, k)
-                y, memories[j], probs = layer.moe(layer.post_attention_layernorm(x), memories[j], k)
+                moe_in = layer.post_attention_layernorm(x)
+                if self.moe_fast:
+                    y, memories[j], probs = moe_gather(layer.moe, moe_in, memories[j], k)
+                else:
+                    y, memories[j], probs = layer.moe(moe_in, memories[j], k)
                 x = x + y
                 self._on_moe(p, k, layer.moe, probs, memories[j])
                 self._on_pass(p, x)

@@ -3,6 +3,7 @@ chunked prefill, sliding windows, routing memory, cache reuse."""
 
 import torch
 
+from sentinal.engine.moe_fast import moe_gather
 from sentinal.engine.reference import ReferenceEngine
 from tests.test_sentinal_model import make
 
@@ -67,3 +68,26 @@ def test_reset_reuses_cache():
     eng.forward(a)
     eng.reset()
     torch.testing.assert_close(eng.forward(b), full_logits(model, b), atol=ATOL, rtol=RTOL)
+
+
+def test_moe_gather_equals_moe():
+    cfg, model = tiny()
+    x = torch.randn(1, 1, cfg.d_model)
+    for k_rt, rescale in ((cfg.top_k, True), (1, False)):
+        model.set_top_k(k_rt, rescale=rescale)
+        for layer in model.core.layers:
+            for loop in range(cfg.max_loops):
+                with torch.inference_mode():
+                    ref = layer.moe(x, None, loop)
+                    got = moe_gather(layer.moe, x, None, loop)
+                torch.testing.assert_close(got[0], ref[0], atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(got[2], ref[2])
+
+
+def test_decode_with_fast_moe_equals_model():
+    cfg, model = tiny()
+    ids = torch.randint(0, cfg.vocab_size, (1, 20))
+    ref = full_logits(model, ids)
+    eng = ReferenceEngine(model, max_len=32, moe_fast=True)
+    got = [eng.forward(ids[:, :6])] + [eng.forward(ids[:, t : t + 1]) for t in range(6, 20)]
+    torch.testing.assert_close(torch.cat(got, 1), ref, atol=ATOL, rtol=RTOL)

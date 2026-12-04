@@ -1,0 +1,35 @@
+"""Sync-free MoE for decoding: no Python loop over experts, no .nonzero(), no GPU->CPU stalls.
+
+For a handful of tokens (decode), gather the k chosen experts' weights by index and run them
+as one batched computation. Same math as MoE.forward. For prefill (many tokens) gathering would
+copy far too much, so the model's own MoE is used there.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+MAX_TOKENS = 4  # above this, fall back to the module (prefill)
+
+
+def moe_gather(moe, x: torch.Tensor, memory=None, loop_idx: int = 0):
+    "Returns (out, memroy, probs), like Moe.Forward"
+    B, T, D = x.shape
+    shared = getattr(moe, "shared", None)
+    if B * T > MAX_TOKENS or moe.routing_memory or (shared is not None and len(shared) > 0):
+        return moe(x, memory, loop_idx)
+
+    flat = x.reshape(-1, D)  # (N, D)
+    logits = moe.router(flat).float() + moe.loop_bias[loop_idx]
+    probs = logits.softmax(-1)
+    idx = (logits + moe.balance_bias.float()).topk(moe.top_k, -1).indices  # (N, k): same choice
+    w = probs.gather(-1, idx)
+    w = w / w.sum(-1, keepdim=True) * moe.routed_scale  # (N, k): smae weights
+
+    ex = moe.experts
+    g = torch.einsum("nd,nkhd->nkh", flat, ex.gate[idx])  # (N, k, hidden)
+    u = torch.einsum("nd,nkhd->nkh", flat, ex.up[idx])
+    y = torch.einsum("nkh,nkdh->nkd", F.silu(g) * u, ex.down[idx])  # (N, k, D)
+    out = (y * w.unsqueeze(-1).to(y.dtype)).sum(1)
+    return out.view(B, T, D), None, probs
