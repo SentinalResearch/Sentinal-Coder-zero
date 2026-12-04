@@ -98,10 +98,14 @@ class ReferenceEngine:
         return moe(x, memory, k)
 
     def _dense(self, block, x, cos, sin, p: int):
-        x = x + self._attend(block.self_attn, block.input_layernorm(x), cos, sin, p, 0)
+        x = x + self._attend_normed(block.input_layernorm, block.self_attn, x, cos, sin, p, 0)
         x = x + block.mlp(block.post_attention_layernorm(x))
         self._on_pass(p, x)
         return x
+
+    def _attend_normed(self, norm, attn, x, cos, sin, p: int, loop_idx: int):
+        """Attention on norm(x). The graph engine overrides this to fuse norm + projections"""
+        return self._attend(attn, norm(x), cos, sin, p, loop_idx)
 
     # ---------------------------------------------------------------- one forward step
     @torch.inference_mode()
@@ -126,7 +130,9 @@ class ReferenceEngine:
             x = x + m.core.loop_emb[k]
             for j, layer in enumerate(m.core.layers):
                 p = L.core(j, k)
-                x = x + self._attend(layer.attn_for(k), layer.input_layernorm(x), cos, sin, p, k)
+                x = x + self._attend_normed(
+                    layer.input_layernorm, layer.attn_for(k), x, cos, sin, p, k
+                )
                 y, memories[j], probs = self._moe(
                     layer.moe, layer.post_attention_layernorm(x), memories[j], k
                 )

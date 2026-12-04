@@ -11,6 +11,12 @@ import torch
 import triton
 import triton.language as tl
 
+# best launch settings per number of experts; fill in from scripts/bench_kernels.py --moe
+CONFIGS = {
+    2: dict(BLOCK_H=16, BLOCK_D_IN=128, BLOCK_D=16, BLOCK_H_IN=128, num_warps=8),
+    8: dict(BLOCK_H=16, BLOCK_D_IN=128, BLOCK_D=16, BLOCK_H_IN=128, num_warps=8),
+}
+
 
 @triton.jit
 def gate_up_kernel(x, G, U, idx, act, D, H, s_e, s_h, BLOCK_H: tl.constexpr, BLOCK_D: tl.constexpr):
@@ -51,24 +57,14 @@ def down_kernel(
     tl.store(part + s * D + rows, ws * acc, mask=rows < D)
 
 
-def moe_decode(
-    x,
-    gate,
-    up,
-    down,
-    idx,
-    w,
-    BLOCK_H: int = 16,
-    BLOCK_D_IN: int = 256,
-    BLOCK_D: int = 16,
-    BLOCK_H_IN: int = 256,
-):
+def moe_decode(x, gate, up, down, idx, w, **override):
     """x (D,), gate/up (E, H, D), down (E, D, H), idx (k,) expert ids, w (k,) weights -> (D,)."""
     assert gate.stride(2) == 1 and up.stride() == gate.stride() and down.stride(2) == 1
     k, (E, H, D) = idx.numel(), gate.shape
+    c = {**CONFIGS.get(k, CONFIGS[8]), **override}
     act = torch.empty((k, H), device=x.device, dtype=torch.float32)
     part = torch.empty((k, D), device=x.device, dtype=torch.float32)
-    gate_up_kernel[(k, triton.cdiv(H, BLOCK_H))](
+    gate_up_kernel[(k, triton.cdiv(H, c["BLOCK_H"]))](
         x,
         gate,
         up,
@@ -78,10 +74,11 @@ def moe_decode(
         H,
         gate.stride(0),
         gate.stride(1),
-        BLOCK_H=BLOCK_H,
-        BLOCK_D=BLOCK_D_IN,
+        BLOCK_H=c["BLOCK_H"],
+        BLOCK_D=c["BLOCK_D_IN"],
+        num_warps=c["num_warps"],
     )
-    down_kernel[(k, triton.cdiv(D, BLOCK_D))](
+    down_kernel[(k, triton.cdiv(D, c["BLOCK_D"]))](
         act,
         down,
         idx,
@@ -91,7 +88,8 @@ def moe_decode(
         H,
         down.stride(0),
         down.stride(1),
-        BLOCK_D=BLOCK_D,
-        BLOCK_H=BLOCK_H_IN,
+        BLOCK_D=c["BLOCK_D"],
+        BLOCK_H=c["BLOCK_H_IN"],
+        num_warps=c["num_warps"],
     )
     return part.sum(0).to(x.dtype)
