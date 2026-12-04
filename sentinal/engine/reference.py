@@ -20,7 +20,12 @@ CAUSAL = "causal"  # marker: plain causal attention over a chunk starting at pos
 
 class ReferenceEngine:
     def __init__(
-        self, model: SentinalModel, max_len: int, n_loops: int | None = None, moe_fast: bool = False
+        self,
+        model: SentinalModel,
+        max_len: int,
+        n_loops: int | None = None,
+        moe_fast: bool = False,
+        triton_moe: bool = False,
     ):
         self.model = model.eval()
         self.cfg = model.cfg
@@ -29,6 +34,7 @@ class ReferenceEngine:
         self.cache = KVCache(self.cfg, max_len, p.device, p.dtype, n_loops=self.n_loops)
         self.layout = self.cache.layout
         self.moe_fast = moe_fast
+        self.triton_moe = triton_moe
 
     def reset(self) -> None:
         self.cache.reset()
@@ -87,7 +93,9 @@ class ReferenceEngine:
         return self._out(attn, x, out, proj)
 
     def _moe(self, moe, x, memory, k):
-        return moe_gather(moe, x, memory, k) if self.moe_fast else moe(x, memory, k)
+        if self.moe_fast:
+            return moe_gather(moe, x, memory, k, use_triton=self.triton_moe)
+        return moe(x, memory, k)
 
     def _dense(self, block, x, cos, sin, p: int):
         x = x + self._attend(block.self_attn, block.input_layernorm(x), cos, sin, p, 0)

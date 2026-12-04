@@ -42,6 +42,8 @@ def main():
         ("reference", lambda: ReferenceEngine(model, L, moe_fast=False)),
         ("sync-free MoE", lambda: ReferenceEngine(model, L, moe_fast=True)),
         ("CUDA graph", lambda: GraphEngine(model, L)),
+        ("Triton MoE", lambda: ReferenceEngine(model, L, moe_fast=True, triton_moe=True)),
+        ("Triton + graph", lambda: GraphEngine(model, L, triton_moe=True)),
     )
     print(f"{'mode':16s} {'k':>2} {'TTFT ms':>8} {'tok/s':>7} {'ceiling':>8} {'% of ceiling':>13}")
     for k in (8, 2):

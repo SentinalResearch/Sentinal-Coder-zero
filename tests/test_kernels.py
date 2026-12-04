@@ -12,3 +12,25 @@ def test_gemv_matches_torch():
         x = torch.randn(K, device="cuda", dtype=torch.bfloat16)
         ref = (W.float() @ x.float()).to(torch.bfloat16)
         torch.testing.assert_close(gemv(W, x), ref, atol=0.1, rtol=0.02)
+
+
+def test_moe_decode_matches_gather():
+    import torch.nn.functional as F
+
+    from sentinal.kernels.moe_decode import moe_decode
+
+    E, H, D = 16, 1120, 1280  # Coder-0 expert shapes
+    g = torch.randn(E, H, D, device="cuda", dtype=torch.bfloat16) * 0.02
+    u = torch.randn(E, H, D, device="cuda", dtype=torch.bfloat16) * 0.02
+    dn = torch.randn(E, D, H, device="cuda", dtype=torch.bfloat16) * 0.02
+    x = torch.randn(D, device="cuda", dtype=torch.bfloat16)
+    for k in (8, 2):
+        idx = torch.randperm(E, device="cuda")[:k]
+        w = torch.softmax(torch.randn(k, device="cuda"), 0)
+        ref = sum(
+            w[i] * (dn[e].float() @ (F.silu(g[e].float() @ x.float()) * (u[e].float() @ x.float())))
+            for i, e in enumerate(idx.tolist())
+        )
+        torch.testing.assert_close(
+            moe_decode(x, g, u, dn, idx, w).float(), ref, atol=2e-2, rtol=2e-2
+        )

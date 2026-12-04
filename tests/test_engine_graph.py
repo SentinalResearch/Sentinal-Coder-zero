@@ -30,3 +30,12 @@ def test_graph_decode_equals_reference():
         atol=1e-4,
         rtol=1e-4,
     )
+
+
+def test_graph_with_triton_moe_equals_reference():
+    cfg, model = tiny()
+    model = model.cuda()
+    ids = torch.randint(0, cfg.vocab_size, (1, 24), device="cuda")
+    ref = decode(ReferenceEngine(model, max_len=32), ids, 6)
+    got = decode(GraphEngine(model, max_len=32, triton_moe=True), ids, 6)
+    torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)

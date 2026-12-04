@@ -16,8 +16,8 @@ from sentinal.engine.reference import ReferenceEngine
 
 
 class GraphEngine(ReferenceEngine):
-    def __init__(self, model, max_len: int, n_loops: int | None = None):
-        super().__init__(model, max_len, n_loops, moe_fast=True)
+    def __init__(self, model, max_len: int, n_loops: int | None = None, triton_moe: bool = False):
+        super().__init__(model, max_len, n_loops, moe_fast=True, triton_moe=triton_moe)
         self.graph = None
         self._static = False
 
