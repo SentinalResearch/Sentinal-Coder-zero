@@ -72,6 +72,7 @@ class ReferenceEngine:
         K, V = self.cache.read(p, T)  # everything up to this step
 
         mask = self._mask(T, attn.window, x.device)
+        self._on_attn(p, attn, q, K, mask)
         if mask is CAUSAL:
             out = F.scaled_dot_product_attention(q, K, V, is_causal=True, enable_gqa=True)
         else:
@@ -85,7 +86,9 @@ class ReferenceEngine:
 
     def _dense(self, block, x, cos, sin, p: int):
         x = x + self._attend(block.self_attn, block.input_layernorm(x), cos, sin, p, 0)
-        return x + block.mlp(block.post_attention_layernorm(x))
+        x = x + block.mlp(block.post_attention_layernorm(x))
+        self._on_pass(p, x)
+        return x
 
     # ---------------------------------------------------------------- one forward step
     @torch.inference_mode()
@@ -105,12 +108,14 @@ class ReferenceEngine:
         for k in range(self.n_loops):
             x = x + m.core.loop_emb[k]
             for j, layer in enumerate(m.core.layers):
+                p = L.core(j, k)
                 h = layer.input_layernorm(x)
-                x = x + self._attend(layer.attn_for(k), h, cos, sin, L.core(j, k), k)
-                y, memories[j], _probs = layer.moe(
-                    layer.post_attention_layernorm(x), memories[j], k
-                )
+                x = x + self._attend(layer.attn_for(k), h, cos, sin, p, k)
+                y, memories[j], probs = layer.moe(layer.post_attention_layernorm(x), memories[j], k)
                 x = x + y
+                self._on_moe(p, k, layer.moe, probs, memories[j])
+                self._on_pass(p, x)
+            self._on_loop_end(k, x)
 
         for i, block in enumerate(m.coda):
             x = self._dense(block, x, cos, sin, L.coda(i))
@@ -118,3 +123,17 @@ class ReferenceEngine:
         logits = F.linear(m.norm(x), m.output_weight())
         self.cache.advance(T)  # once, after all passes wrote
         return logits
+
+    # ---------------------------------------------------------------- hooks
+    # No-ops here. TraceEngine overrides them to record; the forward itself never changes.
+    def _on_attn(self, p, attn, q, K, mask):
+        pass
+
+    def _on_moe(self, p, k, moe, probs, memory):
+        pass
+
+    def _on_pass(self, p, x):
+        pass
+
+    def _on_loop_end(self, k, x):
+        pass
