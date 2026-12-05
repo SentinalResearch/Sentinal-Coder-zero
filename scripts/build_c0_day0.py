@@ -19,6 +19,7 @@ from sentinal.config import SentinalConfig, load_yaml, save_yaml
 from sentinal.eval.bpb import bpb_sentinal
 from sentinal.transplant.build import build_v2_from_qwen, init_model
 from sentinal.transplant.inputs import DONOR_BPB, load_inputs
+from sentinal.transplant.width_pca import combined_cov, pca_basis
 
 
 def git_commit() -> str:
@@ -40,8 +41,6 @@ def main() -> None:
         default="calib_stats_fim.pt",
         help="calibration stats file in /data/transplant/<donor>/",
     )
-    ap.add_argument("--stats", default="calib_stats_fim.pt",...)
-    ap.add_argument("--out", default="c0-day0-fim")
     args = ap.parse_args()
     t0 = time.time()
 
@@ -53,6 +52,10 @@ def main() -> None:
 
     print("2/4 build_v2_from_qwen (CPU)", flush=True)
     new_sd, report = build_v2_from_qwen(inp.sd, inp.dc, inp.stats, inp.kept, tc)
+    Q, _ = pca_basis(combined_cov(inp.stats), tc.d_model)
+    E_trim = inp.sd["model.embed_tokens.weight"].float()[torch.tensor(inp.kept)]
+    assert torch.allclose(new_sd["embed_tokens.weight"], E_trim @ Q, atol=1e-4), "Q mismatch"
+    del E_trim
     inp.sd = None  # free the donor (6 GB)
     model = init_model(tc, new_sd).eval()
     del new_sd  # free the built dict (5 GB)
@@ -76,6 +79,7 @@ def main() -> None:
         k: v.detach().to("cpu", torch.bfloat16).contiguous() for k, v in model.state_dict().items()
     }
     save_file(state, str(ckpt / "model.safetensors"), metadata={"format": "pt"})
+    torch.save(Q.contiguous(), ckpt / "Q.pt")  # (1536, 1280), fp32
     save_yaml(tc, ckpt / "config.yaml")
     (ckpt / "report.json").write_text(
         json.dumps(
