@@ -45,6 +45,7 @@ def main() -> None:
     ap.add_argument("--min-bytes", type=int, default=1_000)
     ap.add_argument("--max-bytes", type=int, default=200_000)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--tokenizer", choices=("donor", "student"), default="donor")
     args = ap.parse_args()
 
     texts = read_calib(paths.CALIB / "python_calib_v0.jsonl")
@@ -54,7 +55,11 @@ def main() -> None:
     files = sorted(
         p for p in root.rglob("*.py") if not any(s in str(p).lower() for s in SKIP_PARTS)
     )
-    tok = Tokenizer.from_file(str(paths.donor(args.donor) / "tokenizer.json"))
+    if args.tokenizer == "student":
+        tok_path = paths.TRANSPLANT / f"{args.donor}-vocab49152" / "tokenizer.json"
+    else:
+        tok_path = paths.donor(args.donor) / "tokenizer.json"
+    tok = Tokenizer.from_file(str(tok_path))
     eot = tok.token_to_id("<|endoftext|>")
     rng = random.Random(args.seed)
     rng.shuffle(files)

@@ -9,6 +9,8 @@ from safetensors.torch import load_file
 
 from sentinal.config import SentinalConfig, load_yaml
 from sentinal.model.sentinal import SentinalModel
+from sentinal.sparse.teal import maybe_apply
+from sentinal.transplant.share_sim import maybe_share
 
 
 def load_checkpoint(
@@ -26,4 +28,10 @@ def load_checkpoint(
             owner = model.get_submodule(".".join(path))
             setattr(owner, leaf, torch.zeros(buf.shape, device=device, dtype=buf.dtype))
     assert not any(p.is_meta for p in model.parameters()), "some weights were not loaded"
-    return model.to(dtype).eval()
+    model = model.to(dtype).eval()
+    model = maybe_share(
+        model, ckpt
+    )  # 1. looped-core simulation (edits weights), if SENTINAL_SHARE is set
+    return maybe_apply(
+        model
+    )  # 2. TEAL sparsity (calibrates on final weights), if SENTINAL_SPARSITY is set

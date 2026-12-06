@@ -20,6 +20,7 @@ dependencies = [
   "accelerate>=1.16.0",
   "human-eval-infilling",
   "evalplus>=0.3.1",
+  "torchao>=0.18.0",
 ]
 
 [project.optional-dependencies]
