@@ -52,7 +52,8 @@ def _sync(device):
 
 
 @torch.inference_mode()
-def generate(engine, prompt_ids: list[int], gc: GenConfig) -> dict:
+def generate(engine, prompt_ids: list[int], gc: GenConfig, until=None) -> dict:
+    """until: optional function(list of generated ids) -> True to stop (e.g. a stop string appeared)."""
     device = engine.cache.k.device
     gen = torch.Generator(device=device).manual_seed(gc.seed) if gc.temperature > 0 else None
     engine.reset()
@@ -67,6 +68,8 @@ def generate(engine, prompt_ids: list[int], gc: GenConfig) -> dict:
 
     out = [nxt]
     while len(out) < gc.max_new_tokens and nxt not in gc.stop_ids:
+        if until is not None and until(out):
+            break
         logits = engine.forward(torch.tensor([[nxt]], device=device))[0, -1]
         nxt = pick(logits, gc, gen)
         out.append(nxt)

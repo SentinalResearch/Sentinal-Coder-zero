@@ -72,8 +72,10 @@ class EngineCompleter:
         ckpt: str,
         tokenizer_path: str,
         device: str = "cuda:0",
-        max_len: int = 4096,
+        max_len: int = 2048,
         stop_on_newline: bool = False,
+        stop_strings: tuple[str, ...] = (),
+        fast: bool = False,
         name: str | None = None,
     ):
         from pathlib import Path
@@ -88,11 +90,30 @@ class EngineCompleter:
         self.tok = Tokenizer.from_file(str(tokenizer_path))
         assert len(self.tok.encode("<|fim_prefix|>").ids) == 1, "FIM token strings not recognized"
         self.model = load_checkpoint(ckpt, device)
-        self.engine = ReferenceEngine(self.model, max_len=max_len)
+        if fast:
+            from sentinal.engine.graph import GraphEngine
+
+            self.engine = GraphEngine(self.model, max_len=max_len, triton_moe=True)
+        else:
+            self.engine = ReferenceEngine(self.model, max_len=max_len)
+        self.max_len = max_len
         stops = set(special_ids(self.tok, STOP_TOKENS))
         if stop_on_newline:
             stops |= {i for i in range(self.tok.get_vocab_size()) if "\n" in self.tok.decode([i])}
         self.stops = stops
+        self.stop_strings = tuple(stop_strings)
+
+    def _until(self):
+        if not self.stop_strings:
+            return None
+
+        def check(out: list[int]) -> bool:
+            if len(out) % 4:  # decoding every token is wasteful
+                return False
+            text = self.tok.decode(out, skip_special_tokens=True)
+            return any(s in text for s in self.stop_strings)
+
+        return check
 
     @torch.inference_mode()
     def complete(self, prompts: list[str], max_new_tokens: int = 64) -> list[str]:
@@ -103,7 +124,9 @@ class EngineCompleter:
         gc = GenConfig(max_new_tokens=max_new_tokens, stop_ids=self.stops)
         outs = []
         for p in tqdm(prompts, desc=self.name):
-            r = generate(self.engine, self.tok.encode(p).ids, gc)
+            ids = self.tok.encode(p).ids
+            assert len(ids) + max_new_tokens <= self.max_len, f"prompt too long ({len(ids)} tokens)"
+            r = generate(self.engine, ids, gc, until=self._until())
             outs.append(self.tok.decode(r["tokens"], skip_special_tokens=True))
         return outs
 
