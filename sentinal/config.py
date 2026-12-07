@@ -107,6 +107,9 @@ class SentinalConfig:
     exit_gate: bool = True
     mtp_heads: int = 1
     rms_eps: float = 1e-6
+    plan: bool = False  # Sentinal thinking path (planner + drafter between loop 1 and 2)
+    plan_k: int = 3  # branches per position
+    plan_mode: str = "branches"  # "branches" = Sentinal, "adapter" = control (never sees branches)
 
     def validate(self) -> None:
         assert self.n_heads % self.n_kv_heads == 0, "n_heads must be a multiple of n_kv_heads"
@@ -120,6 +123,7 @@ class SentinalConfig:
         if self.attn_per_loop:
             assert self.loop_lora_rank == 0, "attn_per_loop, replaces LoRA: set loop_lora_rank=0"
             assert self.max_loops >= 2, "attn_per_loop needs max_loops >= 2"
+        assert self.plan_mode in ("branches", "adapter")
 
     # -- size accounting (check before building; numbers go in the paper) --
     def _attn_params(self) -> int:
@@ -131,7 +135,7 @@ class SentinalConfig:
         qkn = 2 * self.head_dim if self.qk_norm else 0
         return q + kv + o + bias + gate + qkn + 2 * self.d_model  # + 2 RMSNorms
 
-    def _lora_parms(self) -> int: 
+    def _lora_parms(self) -> int:
         """Per-loop LoRA on q/k/v/o of each core layer (+ q/k/v bias deltas)."""
         if self.loop_lora_rank == 0:
             return 0
@@ -140,8 +144,8 @@ class SentinalConfig:
         q, kv = self.n_heads * self.head_dim, self.n_kv_heads * self.head_dim
         per_loop = r * (d + q) + 2 * r * (d + kv) + r * (q + d)
 
-        if self.qkv_bias: 
-            per_loop += q+2 * kv
+        if self.qkv_bias:
+            per_loop += q + 2 * kv
 
         return self.max_loops * per_loop
 
@@ -152,12 +156,12 @@ class SentinalConfig:
         dense_layer = attn + swiglu(self.dense_ffn_hidden)
 
         expert = swiglu(self.expert_hidden)
-        router = self.d_model * self.n_experts + self.max_loops * self.n_experts # + per-loop bias
+        router = self.d_model * self.n_experts + self.max_loops * self.n_experts  # + per-loop bias
         if self.routing_memory:
-            router += self.n_experts ** 2 + 1
+            router += self.n_experts**2 + 1
         n_attn = self.max_loops if self.attn_per_loop else 1
-        norms = 2 * self.d_model             # input + post-attention RMSNorm: per layer, not per loop
-        core_common = n_attn * (attn-norms)+ norms +self._lora_parms() + router
+        norms = 2 * self.d_model  # input + post-attention RMSNorm: per layer, not per loop
+        core_common = n_attn * (attn - norms) + norms + self._lora_parms() + router
         core_total = core_common + (self.n_experts + self.n_shared_experts) * expert
         core_active = core_common + (self.top_k + self.n_shared_experts) * expert
 

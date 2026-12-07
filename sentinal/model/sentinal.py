@@ -9,6 +9,7 @@ from torch import nn
 from sentinal.config import SentinalConfig
 from sentinal.model.layers import DecoderBlock, RotaryEmbedding
 from sentinal.model.loop import LoopedCore
+from sentinal.model.plan import Drafter, Planner
 
 
 def dense_block(cfg: SentinalConfig, window: int | None) -> DecoderBlock:
@@ -72,6 +73,8 @@ class SentinalModel(nn.Module):
 
         self.apply(self._init_weights)
         self._rest_identity_parts()
+        self.planner = Planner(cfg.d_model, cfg.rms_eps, cfg.plan_mode) if cfg.plan else None
+        self.drafter = Drafter(cfg.d_model) if cfg.plan else None
 
     # ----------------------- init
     @staticmethod
@@ -99,22 +102,58 @@ class SentinalModel(nn.Module):
                 nn.init.zeros_(m.mem_alpha)
         nn.init.zeros_(self.core.loop_emb)
 
+    def ending(self, z):
+        """the model's own output head: lm_head(norm(z))."""
+        return F.linear(self.norm(z), self.output_weight())
+
+    def draft(self, h1):
+        """The model's own branches from the loop-1 state (ids discrete, log-probs detached)."""
+        k = self.cfg.plan_k
+        lp1 = self.ending(self.drafter.first(h1)).float().log_softmax(-1)
+        cand_lp, cand = lp1.topk(k, dim=-1)
+        lp2 = self.ending(self.drafter.second(h1, self.embed_tokens(cand))).float().log_softmax(-1)
+        next_lp, nxt = lp2.max(-1)
+        return dict(cand=cand, cand_lp=cand_lp.detach(), next=nxt, next_lp=next_lp.detach())
+
     # --------------------------- forward
     def output_weight(self) -> torch.Tensor:
         return self.embed_tokens.weight if self.cfg.tie_embeddings else self.lm_head.weight
 
-    def forward(self, input_ids: torch.Tensor, n_loops: int | None = None) -> dict:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        n_loops: int | None = None,
+        positions: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+        plan: dict | str | None = None,
+        plan_keep: torch.Tensor | None = None,
+    ) -> dict:
+        """positions/attn_mask: optional custom layout (e.g. branch trees). Default = plain causal."""
         T = input_ids.shape[1]
         x = self.embed_tokens(input_ids)
-        cos, sin = self.rope(torch.arange(T, device=input_ids.device), x.dtype)
+        if positions is None:
+            positions = torch.arange(T, device=input_ids.device)
+        cos, sin = self.rope(positions, x.dtype)
+
+        extra, between = {}, None
+        if self.planner is not None and plan is not None:
+
+            def between(k, x):
+                if k != 0:
+                    return x
+                extra["h_loop1"] = x
+                br = self.draft(x) if isinstance(plan, str) else plan
+                extra["branches"] = br
+                return self.planner(X, self.embed_tokens, br, plan_keep)
+
         for block in self.prelude:
-            x = block(x, cos, sin)
-        x, gate_logits = self.core(x, cos, sin, n_loops or self.cfg.max_loops)
+            x = block(x, cos, sin, attn_mask=attn_mask)
+        x, gate_logits = self.core(x, cos, sin, n_loops or self.cfg.max_loops, attn_mask=attn_mask)
         for block in self.coda:
-            x = block(x, cos, sin)
+            x = block(x, cos, sin, attn_mask=attn_mask)
         h = self.norm(x)
         out = {"logits": F.linear(h, self.output_weight()), "gate_logits": gate_logits, "hidden": h}
-        if self.mtp is not None:
+        if self.mtp is not None and attn_mask is None:  # MTP assumes a plain causal sequence
             out["mtp_logits"] = self.mtp(
                 h, input_ids, cos, sin, self.embed_tokens, self.output_weight()
             )

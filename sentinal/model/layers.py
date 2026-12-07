@@ -89,7 +89,12 @@ class GQAttention(nn.Module):
         self.lora: LoopLoRA | None = None  # set by core layers when loop_lora_rank > 0
 
     def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, loop_idx: int = 0
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        loop_idx: int = 0,
+        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, T, _ = x.shape
 
@@ -106,10 +111,17 @@ class GQAttention(nn.Module):
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
 
         mask = attention_mask(T, self.window, x.device)
-        if mask is None:
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        if attn_mask is not None:  # custom mask (e.g. branch trees): True = may attend
+            assert self.window is None or self.window >= T, (
+                "custom masks don't support sliding window yet"
+            )
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, enable_gqa=True)
         else:
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+            mask = attention_mask(T, self.window, x.device)
+            if mask is None:
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            else:
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
 
         if self.gate_proj is not None:
             gate = 2 * torch.sigmoid(self.gate_proj(x))
@@ -198,6 +210,8 @@ class DecoderBlock(nn.Module):
         self.post_attention_layernorm = nn.RMSNorm(d_model, eps)
         self.mlp = SwiGLU(d_model, ffn_hidden)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, attn_mask=None
+    ) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, attn_mask=attn_mask)
         return x + self.mlp(self.post_attention_layernorm(x))

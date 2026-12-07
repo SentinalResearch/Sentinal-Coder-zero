@@ -21,9 +21,11 @@ class CoreLayer(nn.Module):
         self.input_layernorm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
         self.self_attn = self._make_attn(cfg, is_global)
 
-        self.self_attn_extra = nn.ModuleList(
-            [self._make_attn(cfg, is_global) for _ in range(cfg.max_loops - 1)]
-        ) if cfg.attn_per_loop else None
+        self.self_attn_extra = (
+            nn.ModuleList([self._make_attn(cfg, is_global) for _ in range(cfg.max_loops - 1)])
+            if cfg.attn_per_loop
+            else None
+        )
 
         if cfg.loop_lora_rank > 0:
             self.self_attn.lora = LoopLoRA(
@@ -45,13 +47,16 @@ class CoreLayer(nn.Module):
             cfg.routing_memory,
             cfg.max_loops,
         )
+
     def attn_for(self, loop_idx):
         if self.self_attn_extra is None or loop_idx == 0:
             return self.self_attn
         return self.self_attn_extra[loop_idx - 1]
 
-    def forward(self, x, cos, sin, memory, loop_idx):
-        x = x + self.attn_for(loop_idx)(self.input_layernorm(x), cos, sin, loop_idx)
+    def forward(self, x, cos, sin, memory, loop_idx, attn_mask=None):
+        x = x + self.attn_for(loop_idx)(
+            self.input_layernorm(x), cos, sin, loop_idx, attn_mask=attn_mask
+        )
         y, memory, probs = self.moe(self.post_attention_layernorm(x), memory, loop_idx)
         return x + y, memory, probs
 
@@ -68,7 +73,6 @@ class CoreLayer(nn.Module):
             output_gate=cfg.attn_output_gate,
             eps=cfg.rms_eps,
         )
-
 
 
 class ExitGate(nn.Module):
@@ -93,7 +97,7 @@ class LoopedCore(nn.Module):
         self.loop_emb = nn.Parameter(torch.zeros(cfg.max_loops, cfg.d_model))  # zero = identity
         self.exit_gate = ExitGate(cfg.d_model, cfg.rms_eps) if cfg.exit_gate else None
 
-    def forward(self, x, cos, sin, n_loops: int):
+    def forward(self, x, cos, sin, n_loops: int, attn_mask=None, between=None):
         B, T, _ = x.shape
         memories = [None] * len(self.layers)  # routing memory m(k-1) per layer
         prev_probs = [None] * len(self.layers)  # last loop's routing, used when memory is off
@@ -104,7 +108,7 @@ class LoopedCore(nn.Module):
             changes = []
             for i, layer in enumerate(self.layers):
                 ref = memories[i] if layer.moe.routing_memory else prev_probs[i]
-                x, memories[i], probs = layer(x, cos, sin, memories[i], k)
+                x, memories[i], probs = layer(x, cos, sin, memories[i], k, attn_mask=attn_mask)
                 change = (
                     torch.ones(B * T, device=x.device)
                     if ref is None
@@ -116,5 +120,8 @@ class LoopedCore(nn.Module):
             if self.exit_gate is not None:
                 routing_change = torch.stack(changes).mean(0).view(B, T)
                 gate_logits.append(self.exit_gate(x, routing_change))
+
+            if between is not None and k < n_loops - 1:
+                x = between(k, x)  # e.g. the planner: think about the future before the next loop
 
         return x, gate_logits
