@@ -144,11 +144,13 @@ class SentinalModel(nn.Module):
                 extra["h_loop1"] = x
                 br = self.draft(x) if isinstance(plan, str) else plan
                 extra["branches"] = br
-                return self.planner(X, self.embed_tokens, br, plan_keep)
+                return self.planner(x, self.embed_tokens, br, plan_keep)
 
         for block in self.prelude:
             x = block(x, cos, sin, attn_mask=attn_mask)
-        x, gate_logits = self.core(x, cos, sin, n_loops or self.cfg.max_loops, attn_mask=attn_mask)
+        x, gate_logits = self.core(
+            x, cos, sin, n_loops or self.cfg.max_loops, attn_mask=attn_mask, between=between
+        )
         for block in self.coda:
             x = block(x, cos, sin, attn_mask=attn_mask)
         h = self.norm(x)
@@ -157,6 +159,7 @@ class SentinalModel(nn.Module):
             out["mtp_logits"] = self.mtp(
                 h, input_ids, cos, sin, self.embed_tokens, self.output_weight()
             )
+        out.update(extra)
         return out
 
     # -------------------------- Helpers
