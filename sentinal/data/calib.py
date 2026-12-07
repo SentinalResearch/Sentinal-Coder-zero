@@ -77,5 +77,5 @@ def fim_transform(text: str, rng, rate: float = 0.5, max_middle_lines: int = 10)
     pre, mid, suf = "".join(lines[:a]), "".join(lines[a:b]), "".join(lines[b:])
     if rng.random() < 0.5 and len(lines[a]) > 2:
         cut = rng.randrange(1, len(lines[a]) - 1)
-        pre, mid = pre + lines[a][:cut], lines[a][:cut] + "".join(lines[a + 1 : b])
+        pre, mid = pre + lines[a][:cut], lines[a][cut:] + "".join(lines[a + 1 : b])
     return f"{FIM_PREFIX}{pre}{FIM_SUFFIX}{suf}{FIM_MIDDLE}{mid}"
