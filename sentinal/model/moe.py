@@ -60,33 +60,53 @@ class MoE(nn.Module):
             self.mem_alpha = nn.Parameter(torch.zeros(()))  # a = sigmoid(0) = 0.5
 
     def forward(self, x: torch.Tensor, memory: torch.Tensor | None = None, loop_idx: int = 0):
-        """x: (B, T, d). memory: (B*T, E) or None. Returns (out, new_memory, probs)."""
+        """x: (B, T, d). memory: (B*T, E) or None. Returns (out, new_memory, probs).
+
+        Tokens are sorted by expert once (one host sync per call, not one per expert), and the
+        stacked expert weights are split with unbind() once per call. Indexing them as W[e] made
+        autograd build a zero tensor the size of the whole 16-expert stack for every expert and
+        projection in backward; unbind() writes the gradients into the stack once.
+        """
         B, T, D = x.shape
         flat = x.reshape(-1, D)
-        logits = self.router(flat).float() + self.loop_bias[loop_idx]  # route in FP32
+        content = self.router(flat).float()  # what this token wants
+        logits = content + self.loop_bias[loop_idx]  # route in FP32
         if self.routing_memory and memory is not None:
             logits = logits + memory @ self.mem_proj.T
         probs = logits.softmax(-1)  # (N, E)
 
-        _, idx = torch.topk(logits + self.balance_bias, self.top_k, dim=-1)  # bias on picks
+        _, idx = torch.topk(logits + self.balance_bias.float(), self.top_k, dim=-1)  # bias on picks
 
         weights = probs.gather(-1, idx)
         weights = weights / weights.sum(-1, keepdim=True)
 
-        out = torch.zeros_like(flat)
-        for e in range(self.n_experts):
-            tok, slot = (idx == e).nonzero(as_tuple=True)
-            if tok.numel() == 0:
-                continue
-            y = self.experts.forward_one(e, flat[tok])
-            out.index_add_(0, tok, y * (weights[tok, slot, None] * self.routed_scale).to(y.dtype))
+        k = idx.shape[1]
+        slot_e = idx.reshape(-1)  # expert of every (token, slot)
+        order = slot_e.argsort(stable=True)
+        tok = order // k  # token of every sorted slot
+        load = torch.bincount(slot_e, minlength=self.n_experts)
+        counts = load.tolist()  # the only host sync
+
+        xs = flat[tok]
+        gate, up, down = (
+            self.experts.gate.unbind(0),
+            self.experts.up.unbind(0),
+            self.experts.down.unbind(0),
+        )
+        ys, start = [], 0
+
+        for e, c in enumerate(counts):
+            if c:
+                xe = xs[start : start + c]
+                ys.append(F.linear(F.silu(F.linear(xe, gate[e])) * F.linear(xe, up[e]), down[e]))
+                start += c
+        w = (weights.reshape(-1)[order] * self.routed_scale).to(xs.dtype)
+        out = torch.zeros_like(flat).index_add_(0, tok, torch.cat(ys) * w[:, None])
         for s in self.shared:
             out = out + s(flat)
 
         with torch.no_grad():
-            self.load_accum += torch.bincount(idx.flatten(), minlength=self.n_experts).float()
-        content = self.router(flat).float() # What this token wants
-        logits = content + self.loop_bias[loop_idx] # Where this loop is allowed to go
+            self.load_accum += load.float()
         new_memory = None
         if self.routing_memory:
             a = torch.sigmoid(self.mem_alpha)

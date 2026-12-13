@@ -19,6 +19,10 @@ def moe_gather(moe, x: torch.Tensor, memory=None, loop_idx: int = 0, use_triton:
     shared = getattr(moe, "shared", None)
     if B * T > MAX_TOKENS or moe.routing_memory:
         return moe(x, memory, loop_idx)
+    teal = getattr(moe, "_teal", None)
+    sparse = getattr(moe.experts, "_sparsified", False)  # TEAL hooks on forward_one
+    if sparse and (teal is None or B * T > 1):
+        return moe(x, memory, loop_idx)  # only the module path applies TEAL (a sync is fine here)
 
     flat = x.reshape(-1, D)  # (N, D)
     logits = moe.router(flat).float() + moe.loop_bias[loop_idx]
@@ -28,7 +32,12 @@ def moe_gather(moe, x: torch.Tensor, memory=None, loop_idx: int = 0, use_triton:
     w = w / w.sum(-1, keepdim=True) * moe.routed_scale  # (N, k): smae weights
 
     ex = moe.experts
-    if use_triton and flat.shape[0] == 1 and x.is_cuda:
+    if teal is not None and flat.shape[0] == 1 and x.is_cuda:
+        from sentinal.kernels.teal_gemv import moe_teal
+
+        out = moe_teal(flat[0], teal.Wgu_t, teal.Wd_t, teal.thr_gu, teal.thr_dn, idx[0], w[0])
+        out = out.to(x.dtype).unsqueeze(0)
+    elif use_triton and flat.shape[0] == 1 and x.is_cuda:
         from sentinal.kernels.moe_decode import moe_decode
 
         out = moe_decode(flat[0], ex.gate, ex.up, ex.down, idx[0], w[0]).unsqueeze(0)

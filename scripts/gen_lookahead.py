@@ -7,7 +7,14 @@ Does thinking ahead *during generation* help c0w-day0? At each step:
              with the highest total log-prob. Confident steps stay greedy.
 Writes EvalPlus samples (solution = prompt + completion); score them with the usual Docker
 evaluation. Run greedy through this same script as the baseline (same stops, same prompts).
-Slow on purpose: no KV cache, the whole sequence is re-run at each step.
+Engines (--engine):
+  legacy  (default) plain model.forward, no KV cache, the whole sequence re-run at each step.
+          The reference: slow, but it is the model exactly as we fit it. Needed for lookahead.
+  graph   greedy only: KV cache + CUDA graph + Triton kernels (MoE, norm+qkv, flash-decoding),
+          and the sparse TEAL kernels when SENTINAL_SPARSITY is set. Same model, ~10-50x faster.
+          Falls back to legacy (with a message) if the engine cannot run this checkpoint.
+          Its numerics differ from legacy at bf16 noise level, so scores can move by a point or
+          two: compare engine runs only with engine runs (files are tagged _eng).
 """
 import argparse
 import json
@@ -18,10 +25,8 @@ import torch
 import os
 from sentinal.engine.load import load_checkpoint
 
-try:  # same stop strings as our EvalPlus runs, if importable (scripts/ is on sys.path)
-    from gen_evalplus import STOPS
-except Exception:
-    STOPS = ("\ndef ", "\nclass ", "\nif __name__", "\nprint(", "\n#", "\nassert")
+# (this used to try `from gen_evalplus import STOPS`, which never existed -> always this tuple)
+STOPS = ("\ndef ", "\nclass ", "\nif __name__", "\nprint(", "\n#", "\nassert")
 EOS_NAMES = ("<|endoftext|>", "<|im_end|>", "<|file_sep|>", "<|fim_pad|>")
 
 
@@ -41,6 +46,10 @@ def parse():
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--out-dir", default="/data/evalplus/lookahead")
     ap.add_argument("--top-k", type=int, default=None, help="experts per token, helper included")
+    ap.add_argument("--engine", default="legacy", choices=["legacy", "graph"],
+                    help="graph = fast KV-cache engine for greedy (see docstring)")
+    ap.add_argument("--verify", type=int, default=32,
+                    help="graph engine: tokens to cross-check against legacy on the first task (0=off)")
 
     return ap.parse_args()
 
@@ -120,8 +129,64 @@ def complete(model, tok, prompt, args, eos, stats):
     return cut(tok.decode(out))
 
 
+def build_engine(model, max_len, args):
+    """GraphEngine, warmed up: compiles the Triton kernels and records the CUDA graph."""
+    from sentinal.engine.graph import GraphEngine
+
+    eng = GraphEngine(model, max_len, triton_moe=True)
+    warm = torch.randint(0, model.cfg.vocab_size, (1, 8), device=args.device)
+    eng.reset()
+    eng.forward(warm)
+    eng.forward(warm[:, :1])  # first one-token step records the graph
+    eng.reset()
+    return eng
+
+
+@torch.no_grad()
+def complete_engine(engine, tok, prompt, args, eos, stats):
+    """Greedy completion through the KV-cache engine. Same stops and truncation as complete()."""
+    engine.reset()
+    ids = torch.tensor([tok.encode(prompt)], device=args.device)
+    logits = engine.forward(ids)[0, -1]  # prefill
+    out = []
+    for _ in range(args.max_new):
+        t = int(logits.argmax())
+        stats["steps"] += 1
+        if t in eos:
+            break
+        out.append(t)
+        if len(out) % 4 == 0:  # decoding every token is wasted work; cut() fixes any overshoot
+            text = tok.decode(out)
+            if cut(text) != text:
+                return cut(text)
+        logits = engine.forward(torch.tensor([[t]], device=args.device))[0, -1]
+    return cut(tok.decode(out))
+
+
+@torch.no_grad()
+def verify_engine(model, engine, tok, prompt, args, n):
+    """Greedy tokens of the engine vs the legacy forward on one prompt (bf16 may diverge late)."""
+    ids = torch.tensor([tok.encode(prompt)], device=args.device)
+    engine.reset()
+    logits = engine.forward(ids)[0, -1]
+    got = []
+    for _ in range(n):
+        got.append(int(logits.argmax()))
+        logits = engine.forward(torch.tensor([[got[-1]]], device=args.device))[0, -1]
+    ref, cur = [], ids
+    for _ in range(n):
+        ref.append(int(next_lp(model, cur)[0].argmax()))
+        cur = torch.cat([cur, torch.tensor([[ref[-1]]], device=args.device)], 1)
+    same = next((i for i, (a, b) in enumerate(zip(got, ref)) if a != b), n)
+    print(f"[verify] engine == legacy for the first {same}/{n} greedy tokens")
+    engine.reset()
+    return same
+
+
 def main():
     args = parse()
+    if args.device.startswith("cuda"):
+        torch.cuda.set_device(torch.device(args.device))  # Triton + CUDA graphs use the CURRENT device
     torch.backends.cuda.matmul.allow_tf32 = True
     model = load_checkpoint(args.ckpt, args.device).eval()
     model.mtp = None                                   # skip the MTP head: not needed here
@@ -132,11 +197,28 @@ def main():
 
     probs = problems(args.dataset)
     tasks = sorted(probs)[args.shard::args.nshards][: args.limit]
+
+    engine = None
+    if args.engine == "graph":
+        if args.mode != "greedy":
+            print("[engine] lookahead needs branching: using legacy")
+        else:
+            try:
+                longest = max(len(tok.encode(probs[t]["prompt"])) for t in tasks)
+                engine = build_engine(model, longest + args.max_new + 8, args)
+                if args.verify:
+                    verify_engine(model, engine, tok, probs[tasks[0]]["prompt"], args, args.verify)
+                print(f"[engine] graph ({engine.teal or 'dense'} TEAL kernels), max_len {engine.cache.max_len}")
+            except Exception as e:  # engine can't run this checkpoint: keep the run going, slowly
+                print(f"[engine] graph unavailable ({type(e).__name__}: {e}); using legacy")
+                engine = None
     tag = "greedy" if args.mode == "greedy" else f"look_k{args.k}_d{args.depth}_t{args.tau}"
     if args.top_k:
         tag += f"_e{args.top_k}"
     if os.environ.get("SENTINAL_SPARSITY"):
         tag += "_teal" + os.environ["SENTINAL_SPARSITY"].replace("qkv=", "").replace("gu=", "").replace("down=", "").replace(",", "-")
+    if engine is not None:
+        tag += "_eng"  # never mix engine and legacy samples in one file (resume + comparisons)
     out = Path(args.out_dir) / f"{args.dataset}_{Path(args.ckpt).name}_{tag}_s{args.shard}of{args.nshards}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
     done = {json.loads(l)["task_id"] for l in out.open()} if out.exists() else set()
@@ -149,7 +231,10 @@ def main():
             if task in done:
                 continue
             prompt = probs[task]["prompt"]
-            completion = complete(model, tok, prompt, args, eos, stats)
+            if engine is not None:
+                completion = complete_engine(engine, tok, prompt, args, eos, stats)
+            else:
+                completion = complete(model, tok, prompt, args, eos, stats)
             f.write(json.dumps({"task_id": task, "solution": prompt + completion}) + "\n")
             f.flush()
             s = max(stats["steps"], 1)

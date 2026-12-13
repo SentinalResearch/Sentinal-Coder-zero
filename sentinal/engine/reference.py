@@ -99,9 +99,13 @@ class ReferenceEngine:
 
     def _dense(self, block, x, cos, sin, p: int):
         x = x + self._attend_normed(block.input_layernorm, block.self_attn, x, cos, sin, p, 0)
-        x = x + block.mlp(block.post_attention_layernorm(x))
+        x = x + self._mlp(block, x)
         self._on_pass(p, x)
         return x
+
+    def _mlp(self, block, x):
+        """Dense feed-forward on the residual stream. The graph engine swaps in sparse kernels."""
+        return block.mlp(block.post_attention_layernorm(x))
 
     def _attend_normed(self, norm, attn, x, cos, sin, p: int, loop_idx: int):
         """Attention on norm(x). The graph engine overrides this to fuse norm + projections"""

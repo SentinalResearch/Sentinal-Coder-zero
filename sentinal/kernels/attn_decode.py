@@ -45,7 +45,11 @@ def attn_partial_kernel(
     m_i = tl.full((GP,), float("-inf"), dtype=tl.float32)  # running max
     l_i = tl.zeros((GP,), dtype=tl.float32)  # running sum of exp
     acc = tl.zeros((GP, HD), dtype=tl.float32)  # running weighted sum of values
-    for n0 in range(sp * CHUNK, (sp + 1) * CHUNK, BLOCK_N):
+    # only walk the part of this chunk that is filled and inside the window; an empty chunk
+    # skips the loop and keeps m = -inf, l = 0, acc = 0 (what the combine kernel expects)
+    lo_c = sp * CHUNK + tl.maximum(lo - sp * CHUNK, 0) // BLOCK_N * BLOCK_N
+    hi_c = tl.minimum((sp + 1) * CHUNK, end)
+    for n0 in range(lo_c, hi_c, BLOCK_N):
         n = n0 + tl.arange(0, BLOCK_N)
         ok = (n < end) & (n >= lo)
         k = tl.load(K + kvh * s_kh + n[:, None] * s_kn + d[None, :], mask=ok[:, None], other=0.0)

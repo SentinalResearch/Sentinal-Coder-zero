@@ -14,7 +14,9 @@ import torch
 from sentinal.engine.reference import ReferenceEngine
 from sentinal.kernels.attn_decode import attn_decode
 from sentinal.kernels.norm_gemv import norm_gemv
+from sentinal.kernels.teal_gemv import dense_mlp_teal, qkv_teal
 from sentinal.model.layers import apply_rope
+from sentinal.sparse.teal_install import install
 
 
 class GraphEngine(ReferenceEngine):
@@ -23,8 +25,15 @@ class GraphEngine(ReferenceEngine):
         self.graph = None
         self._static = False
         self._fused = {}
+        sp = getattr(model, "_sparsifier", None)  # set by sparse.teal.maybe_apply
+        if sp is not None:
+            assert sp.levels.get("neurons", 0) == 0, "CUDA graph decode has no 'neurons' kernel"
+            self.teal = install(model, sp)  # sparse weight layout + kernels; idempotent
+        else:
+            self.teal = []
         for attn in self._attentions():
-            self._fuse(attn)
+            if not hasattr(attn, "_teal"):
+                self._fuse(attn)
 
     def _attentions(self):
         m = self.model
@@ -66,10 +75,15 @@ class GraphEngine(ReferenceEngine):
     def _attend_normed(self, norm, attn, x, cos, sin, p: int, loop_idx: int):
         if not self._static:
             return super()._attend_normed(norm, attn, x, cos, sin, p, loop_idx)
-        W, b, splits = self._fused[id(attn)]
         H, KV, hd = attn.n_heads, attn.n_kv_heads, attn.head_dim
-        eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
-        y = norm_gemv(x.view(-1), norm.weight, eps, W, b)  # norm + q,k,v,gate: 1 launch
+        t = getattr(attn, "_teal", None)
+        if t is not None:  # TEAL: norm + threshold + q,k,v,gate, skipping small inputs' weights
+            y = qkv_teal(x, norm, t.Wt, t.thr, t.bias).to(x.dtype)
+            splits = t.splits
+        else:
+            W, b, splits = self._fused[id(attn)]
+            eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
+            y = norm_gemv(x.view(-1), norm.weight, eps, W, b)  # norm + q,k,v,gate: 1 launch
         parts = y.split(splits)
         q = parts[0].view(1, 1, H, hd).transpose(1, 2)
         k = parts[1].view(1, 1, KV, hd).transpose(1, 2)
@@ -86,6 +100,13 @@ class GraphEngine(ReferenceEngine):
         if attn.gate_proj is not None:
             out = out * (2 * torch.sigmoid(parts[3])).unsqueeze(-1)
         return attn.o_proj(out.reshape(1, 1, H * hd))
+
+    def _mlp(self, block, x):
+        t = getattr(block.mlp, "_teal", None)
+        if not self._static or t is None:
+            return super()._mlp(block, x)
+        y = dense_mlp_teal(x, block.post_attention_layernorm, t.Wgu_t, t.Wd_t, t.thr_gu, t.thr_dn)
+        return y.to(x.dtype).view_as(x)
 
     def _capture(self) -> None:
         dev = self.cache.k.device

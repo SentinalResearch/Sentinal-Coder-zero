@@ -212,6 +212,7 @@ def _patch_experts(sp, experts, name, loop_of, preds=None):
         err = ((a - b).norm() / a.norm()).item()
         assert err < 1e-2, f"patched expert differs from original (rel err {err:.2e})"
     experts.forward_one = forward_one
+    experts._sparsified = True  # engines: the gather fast path would silently skip TEAL
 
 
 def attach(model, sp):
@@ -260,7 +261,7 @@ def attach(model, sp):
     for i, c in enumerate(model.core.layers):
         name = f"core.{i}"
         if on("qkv"):
-            attns = [c.self_attn] + list(c.self_attn_extra)
+            attns = [c.self_attn] + list(c.self_attn_extra or [])
             for l, at in enumerate(attns):
                 for lin in (at.q_proj, at.k_proj, at.v_proj, at.gate_proj):
                     lin.register_forward_pre_hook(
