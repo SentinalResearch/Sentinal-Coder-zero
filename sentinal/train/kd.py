@@ -139,5 +139,6 @@ def save_kd_checkpoint(sd, cfg, k, mtp_sd, init_dir, out_dir, report):
     out_dir.mkdir(parents=True, exist_ok=True)
     save_file(sd, str(out_dir / "model.safetensors"), metadata={"format": "pt"})
     save_yaml(type(cfg)(**{**vars(cfg), "top_k": k}), out_dir / "config.yaml")
-    shutil.copy(Path(init_dir) / "Q.pt", out_dir / "Q.pt")
+    if (Path(init_dir) / "Q.pt").exists():  # optional
+        shutil.copy(Path(init_dir) / "Q.pt", out_dir / "Q.pt")
     (out_dir / "report.json").write_text(json.dumps(report, indent=2, default=str))

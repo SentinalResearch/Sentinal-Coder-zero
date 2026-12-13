@@ -66,7 +66,8 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     save_file(sd, str(out / "model.safetensors"), metadata={"format": "pt"})
     save_yaml(cfg, out / "config.yaml")
-    shutil.copy(base / "Q.pt", out / "Q.pt")
+    if (base / "Q.pt").exists():  # optional
+        shutil.copy(base / "Q.pt", out / "Q.pt")
 
     print(f"\n{'pass':>4}  {'start (k=8)':>11}  {'end (k=2)':>9}")
     for p in sorted(after, key=int):

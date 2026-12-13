@@ -173,7 +173,8 @@ def main() -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
         save_file(sd, str(out_dir / "model.safetensors"), metadata={"format": "pt"})
         save_yaml(type(cfg)(**{**vars(cfg), "top_k": k}), out_dir / "config.yaml")
-        shutil.copy(Path(init_dir) / "Q.pt", out_dir / "Q.pt")
+        if (Path(init_dir) / "Q.pt").exists():  # optional
+            shutil.copy(Path(init_dir) / "Q.pt", out_dir / "Q.pt")
         (out_dir / "report.json").write_text(json.dumps(report, indent=2, default=str))
 
     def save(tag: str, k: int):
@@ -193,7 +194,8 @@ def main() -> None:
         save_file(sd, str(out / "model.safetensors"), metadata={"format": "pt"})
         c = type(cfg)(**{**vars(cfg), "top_k": k})
         save_yaml(c, out / "config.yaml")
-        shutil.copy(start / "Q.pt", out / "Q.pt")
+        if (start / "Q.pt").exists():  # optional
+            shutil.copy(start / "Q.pt", out / "Q.pt")
         (out / "report.json").write_text(
             json.dumps({**vars(args), "step": step, "top_k": k}, indent=2)
         )

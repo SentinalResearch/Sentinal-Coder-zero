@@ -32,7 +32,8 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     save_file(sd, str(out / "model.safetensors"), metadata={"format": "pt"})
     save_yaml(cfg, out / "config.yaml")
-    shutil.copy(src / "Q.pt", out / "Q.pt")
+    if (src / "Q.pt").exists():  # optional
+        shutil.copy(src / "Q.pt", out / "Q.pt")
     (out / "report.json").write_text(json.dumps({"from": args.src, "top_k": args.k}, indent=2))
     print("->", out)
 
