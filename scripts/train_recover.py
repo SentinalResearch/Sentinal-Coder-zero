@@ -64,6 +64,10 @@ def parse():
     ap.add_argument("--eval-chunks", type=int, default=32)
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--save-every", type=int, default=5000)
+    ap.add_argument("--resume-every", type=int, default=500,
+                    help="optimizer steps between resume points (<out>/resume.pt, overwritten atomically); 0 = off")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue from <out>/resume.pt if it exists (same --init/--seed/--tokens/data as the first run)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--teacher-device", default="cuda:1")
     ap.add_argument("--seed", type=int, default=0)
@@ -296,6 +300,45 @@ def save(student, mtp, args, k, tag):
     print(f"  saved {out}  (evaluate with SENTINAL_SPARSITY='{args.sparsity}')")
 
 
+RESUME_KEYS = ("init", "seed", "tokens", "seq_len", "batch", "accum", "lr", "warmup", "start_k", "final_k",
+               "anneal", "train", "corpus", "teacher_cache", "sparsity", "ce", "topn")
+
+
+def save_resume(student, params, opt, args, step, k, seen, run, kd_m, ce_m):
+    """Everything needed to continue: trained tensors, balance bias, optimizer state, position in the data."""
+    names = {id(p): n for n, p in student.named_parameters()}
+    state = dict(
+        step=step, k=k, seen=seen, run=run.copy(), kd_m=kd_m, ce_m=ce_m,
+        cfg={a: getattr(args, a) for a in RESUME_KEYS},
+        params={names[id(p)]: p.detach().cpu() for p in params},
+        bias=[l.moe.balance_bias.detach().cpu() for l in student.core.layers],
+        opt=opt.state_dict(), rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state(args.device))
+    path = Path(args.out) / "resume.pt"
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, path)                       # a crash mid-write leaves the previous resume point intact
+
+
+def load_resume(student, params, opt, args):
+    """Returns the saved state (after loading it into the model and optimizer), or None if there is none."""
+    path = Path(args.out) / "resume.pt"
+    if not path.exists():
+        return None
+    st = torch.load(path, map_location="cpu", weights_only=False)
+    bad = {a: (st["cfg"][a], getattr(args, a)) for a in RESUME_KEYS if st["cfg"][a] != getattr(args, a)}
+    assert not bad, f"{path} was written with different settings (saved, now): {bad}"
+    named = dict(student.named_parameters())
+    with torch.no_grad():
+        for n, v in st["params"].items():
+            named[n].copy_(v)
+        for layer, b in zip(student.core.layers, st["bias"]):
+            layer.moe.balance_bias.copy_(b.to(layer.moe.balance_bias.device))
+    opt.load_state_dict(st["opt"])
+    torch.set_rng_state(st["rng"])
+    torch.cuda.set_rng_state(st["cuda_rng"], args.device)
+    return st
+
+
 def main():
     args = parse()
     torch.manual_seed(args.seed)
@@ -346,18 +389,25 @@ def main():
           f"over {int(args.anneal * total)} steps; TEAL '{args.sparsity}'; balance-rate {args.balance_rate}")
 
     Path(args.out).mkdir(parents=True, exist_ok=True)
-    logf = open(Path(args.out) / "log.csv", "w", newline="")
+    st = load_resume(student, params, opt, args) if args.resume else None
+    logf = open(Path(args.out) / "log.csv", "a" if st else "w", newline="")
     log = csv.writer(logf)
-    log.writerow(["step", "k", "kd", "ce", "lr", "eval_ce", "eval_kl", "agree"])
-
     k = args.start_k
-    e = evaluate(student, teacher, corpus, cache, args)
-    print(f"step 0 (k={k}): eval CE {e[0]:.4f}  KL {e[1]:.4f}  agreement with teacher {e[2]:.3f}")
-    for moe in student.moe_layers():                      # the first eval must not leak into the load counter either
+    if st:
+        step0, k, seen, run, kd_m, ce_m = st["step"], st["k"], st["seen"], st["run"], st["kd_m"], st["ce_m"]
+        if k != 8:
+            student.set_top_k(k, rescale=False)
+        print(f"RESUMED from {Path(args.out) / 'resume.pt'} at step {step0}/{total} (k={k}, {seen} chunks seen)")
+        del st
+    else:
+        log.writerow(["step", "k", "kd", "ce", "lr", "eval_ce", "eval_kl", "agree"])
+        e = evaluate(student, teacher, corpus, cache, args)
+        print(f"step 0 (k={k}): eval CE {e[0]:.4f}  KL {e[1]:.4f}  agreement with teacher {e[2]:.3f}")
+        step0, run, seen, kd_m, ce_m = 0, np.zeros(2), 0, float("nan"), float("nan")
+    for moe in student.moe_layers():                      # an eval must not leak into the load counter either
         moe.pop_load()
-    t0, run, seen = time.time(), np.zeros(2), 0
-    kd_m = ce_m = float("nan")
-    for step in range(1, total + 1):
+    t0 = time.time()
+    for step in range(step0 + 1, total + 1):
         new_k = k_at(step, total, args)
         if new_k != k:
             k = new_k
@@ -384,7 +434,7 @@ def main():
                 moe.update_balance_bias(load, args.balance_rate)
 
         if step % 50 == 0:
-            rate = step / (time.time() - t0)
+            rate = (step - step0) / (time.time() - t0)
             kd_m, ce_m = run / 50
             run[:] = 0
             print(f"step {step}/{total}  k={k}  kd {kd_m:.4f}  ce {ce_m:.4f}  lr {lr:.1e}  "
@@ -396,6 +446,8 @@ def main():
             logf.flush()
         if step % args.save_every == 0 or step == total:
             save(student, mtp, args, k, f"step{step}" if step < total else "final")
+        if args.resume_every and step % args.resume_every == 0 and step < total:
+            save_resume(student, params, opt, args, step, k, seen, run, kd_m, ce_m)
     print("done")
 
 
